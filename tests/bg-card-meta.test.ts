@@ -264,6 +264,54 @@ describe("bg card _meta.backgroundTask", () => {
     }
   });
 
+  it("an output file over the 16 KiB read bound keeps its HEAD (the final message)", async () => {
+    // The bound is head-kept because output.txt holds ONLY the run's final
+    // message — a pad-before-content file would pass under a tail read, so
+    // the pad goes FIRST: only a head read can produce the marker.
+    const dir = mkdtempSync(path.join(tmpdir(), "bg-bound-"));
+    try {
+      const output = path.join(dir, "output.txt");
+      const pad = "p".repeat(20 * 1024); // over the 16 KiB read bound
+      writeFileSync(output, pad + "MARKER-TAIL\n", "utf8");
+      const server = makeServer();
+      const l = new BackgroundTaskListener(server as unknown as ZcodeAcpServer, "sess_test");
+      l.handleEvent(
+        zcodeEvent("session.updated", {
+          taskId: "task_big",
+          taskKind: "subagent",
+          toolName: "Agent",
+          status: "running",
+        }),
+      );
+      await tick();
+      l.handleEvent(
+        zcodeEvent("session.updated", {
+          taskId: "task_big",
+          taskKind: "subagent",
+          status: "completed",
+          outputPath: output,
+        }),
+      );
+      await tick();
+      const seal = server.calls.find(
+        (c) =>
+          c.update["sessionUpdate"] === "tool_call_update" &&
+          c.update["toolCallId"] === cardIdOf(server, "task_big") &&
+          c.update["status"] === "completed",
+      )!.update;
+      const resultText = bgMeta(seal)["resultText"] as string;
+      // The head was read: it starts at byte 0, NOT at the 16 KiB window.
+      expect(resultText.startsWith("p")).toBe(true);
+      expect(resultText.startsWith(pad.slice(0, 4096))).toBe(true);
+      // The 4096-char head-kept clamp bounds it (4096 chars + the tail
+      // marker); the pad content beyond the cut is gone.
+      expect(resultText.length).toBe(4097);
+      expect(resultText).not.toContain("MARKER-TAIL");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("a 4.0 spawn-first subagent is classified, tracked, and settles from its spawn event", async () => {
     // 4.0: the first event for a subagent is SubagentSpawned — a generic
     // session.updated carrying childSessionId and NO taskKind, with no
