@@ -1,5 +1,5 @@
 /**
- * Remote session delete endpoint, served on the bridge's loopback HTTP server
+ * Remote session delete endpoints, served on the bridge's loopback HTTP server
  * and byte-proxied by the hub at POST /api/instances/{id}/sessions/{sessionId}/delete.
  *
  * "Delete" is by default the upstream App's soft delete: the tasks-index row
@@ -20,6 +20,23 @@
  * written FIRST (hide before the slow purge), so any purge failure degrades
  * to the plain soft delete; a completed purge removes the tasks row (its
  * bytes are gone — the row would be a zombie every reader filters around).
+ *
+ * `POST /sessions/{sid}/purge-queued` is the QUEUED-purge capability route
+ * (proposal 0005): the hub's durable purge queue dispatches here ONLY to
+ * bridges that advertise the capability (the route's existence is the gate —
+ * a legacy #376 bridge answers 404 harmlessly, and a field on the legacy
+ * /delete route was rejected as the gate precisely because an old handler
+ * would ignore unknown body fields and run an UNGUARDED purge). The request
+ * carries the queued intent's binding (workspace, deletion generation) and
+ * its fencing claim; the handler recomputes the session's CURRENT workspace
+ * attribution, refuses on mismatch or unreadable attribution (fail closed),
+ * re-checks arming (403 → terminal for the queue) and re-checks the deletion
+ * generation inside the purge-queue store's file lock, so a tombstone revival
+ * (generation bump) can only linearize before the check or after the execute.
+ * Every classified outcome is answered as a machine-readable disposition
+ * (completed / incomplete / blocked / unavailable / unconfirmed / terminal)
+ * and recorded durably in the queue store by the bridge itself, so a hub
+ * death mid-relay still leaves the execution "known settled".
  */
 
 import { randomUUID } from "node:crypto";
@@ -29,6 +46,13 @@ import { hardDeleteArmed } from "../config/user-config.js";
 import type { ZcodeAcpServer } from "../server.js";
 import { deleteTaskRows, retireTasks, softDeleteTask, taskWorkspacePath } from "../tasks-index.js";
 import { log, warn } from "../utils.js";
+import {
+  purgeEntryKey,
+  readPurgeEntry,
+  recordPurgeDisposition,
+  runInPurgeQueueLock,
+  type PurgeDisposition,
+} from "./purge-queue.js";
 import { liveZcodeSids } from "./session-list-endpoint.js";
 
 /** Same charset gate as the hub's beforeId/sessionId validation. */
@@ -250,6 +274,395 @@ export function createSessionDeleteHandler(
       return;
     }
     void handleDelete(server, req, res, sessionId).catch(() => {
+      if (res.headersSent) res.destroy();
+      else sendText(res, 500, "internal error");
+    });
+  };
+}
+
+// ---------- queued purge (proposal 0005: the durable queue's executor) ----------
+
+/** The queued intent binding the hub dispatches with a queued purge. */
+interface QueuedPurgeRequest {
+  workspacePath: string;
+  generation: number;
+  operationId: string;
+  claimToken: string;
+}
+
+function parseQueuedPurgeBody(
+  raw: Record<string, unknown> | undefined,
+): QueuedPurgeRequest | undefined {
+  if (!raw) return undefined;
+  const workspacePath = raw["workspacePath"];
+  const generation = raw["generation"];
+  const operationId = raw["operationId"];
+  const claimToken = raw["claimToken"];
+  if (typeof workspacePath !== "string" || workspacePath.length === 0) return undefined;
+  if (typeof generation !== "number" || !Number.isFinite(generation)) return undefined;
+  if (typeof operationId !== "string" || operationId.length === 0) return undefined;
+  if (typeof claimToken !== "string" || claimToken.length === 0) return undefined;
+  return { workspacePath, generation, operationId, claimToken };
+}
+
+/** The purge-queue store lock is held across the destructive execute; the
+ * acquire wait must outlive another bridge's whole execute window. */
+const QUEUED_EXECUTE_LOCK_WAIT_MS = 45_000;
+
+interface QueuedAnswer {
+  disposition?: PurgeDisposition;
+  reason?: string;
+  /** Reconcile verdict: data still present — the hub may dispatch an execute. */
+  executeReady?: boolean;
+}
+
+/**
+ * Run the read-only preview and map it to a disposition. `reconcile` marks
+ * the not-found reading: at EXECUTE time a not-found cannot distinguish byte
+ * removal from a soft delete (item 10), so it becomes `unconfirmed`
+ * (reconcile first); after reconciliation the SAME not-found is the
+ * terminal verdict (item 5).
+ */
+async function runDeletionPreview(
+  server: ZcodeAcpServer,
+  sessionId: string,
+  workspacePath: string,
+  reconcile: boolean,
+): Promise<{ kind: "answer"; answer: QueuedAnswer } | { kind: "revision"; revision: string }> {
+  let preview: DeletionPreview | undefined;
+  try {
+    const resp = await backendRequest(server, "v4/storage/sessionData/deletionPreview", {
+      sessionId,
+      workspace: { workspacePath },
+    });
+    if (resp.error) {
+      return {
+        kind: "answer",
+        answer: {
+          disposition: "unavailable",
+          reason: `preview failed: ${resp.error.message ?? "unknown"}`,
+        },
+      };
+    }
+    preview = (resp.result ?? {}) as DeletionPreview;
+  } catch (e) {
+    return {
+      kind: "answer",
+      answer: {
+        disposition: "unavailable",
+        reason: `preview failed: ${e instanceof Error ? e.message : String(e)}`,
+      },
+    };
+  }
+  if (preview?.completed) {
+    // Positive completion receipt (item 10): a previous execution destroyed
+    // the bytes — finish the record, never re-execute.
+    await deleteTaskRows([sessionId]);
+    return { kind: "answer", answer: { disposition: "completed" } };
+  }
+  if (preview?.blockedReason) {
+    if (preview.blockedReason === "not-found" && reconcile) {
+      return {
+        kind: "answer",
+        answer: { disposition: "terminal", reason: "not-found after reconciliation" },
+      };
+    }
+    return { kind: "answer", answer: { disposition: "blocked", reason: preview.blockedReason } };
+  }
+  if (!preview?.revision) {
+    return {
+      kind: "answer",
+      answer: { disposition: "unavailable", reason: "preview returned no revision" },
+    };
+  }
+  return { kind: "revision", revision: preview.revision };
+}
+
+/** One backend RPC with the shared deletion-face timeout. */
+async function backendRequest(
+  server: ZcodeAcpServer,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<{ result?: unknown; error?: { message?: string } }> {
+  const backend = await server.ensureBackend();
+  return backend.request(server.nextId(), method, params, DELETION_RPC_TIMEOUT_MS) as Promise<{
+    result?: unknown;
+    error?: { message?: string };
+  }>;
+}
+
+async function handleQueuedPurge(
+  server: ZcodeAcpServer,
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessionId: string,
+): Promise<void> {
+  const parsed = await readOptionalJson(req);
+  const body = parseQueuedPurgeBody(parsed);
+  // Strict before anything else: an unclassifiable request must never reach
+  // a destructive act with partial binding.
+  if (!SESSION_ID_RE.test(sessionId) || !body) {
+    sendText(res, 400, "invalid queued-purge request");
+    return;
+  }
+  // Arming re-check at drain (item 12): a 403 here is TERMINAL for the
+  // queued intent (retire + report), never a retry.
+  if (!hardDeleteArmed()) {
+    sendText(
+      res,
+      403,
+      "purge disabled — arm it via delete.purge in the user config or ZCODE_ACP_DELETE_PURGE=1",
+    );
+    return;
+  }
+  const answer = (a: QueuedAnswer): void => {
+    sendJson(res, 200, {
+      ok: true,
+      operationId: body.operationId,
+      ...(a.disposition !== undefined ? { disposition: a.disposition } : {}),
+      ...(a.reason !== undefined ? { reason: a.reason } : {}),
+      ...(a.executeReady !== undefined ? { executeReady: a.executeReady } : {}),
+    });
+  };
+  const recordOutcome = (disposition: PurgeDisposition, reason?: string): void => {
+    // Durable evidence, fenced by the claim token: even if the hub dies
+    // before recording, the entry reads "known settled" (item 9).
+    void recordPurgeDisposition(
+      purgeEntryKey(body.workspacePath, sessionId),
+      body.claimToken,
+      disposition,
+      reason,
+      body.operationId,
+    ).catch(() => undefined);
+  };
+
+  // Live conversations are never purged — blocked (retryable), not refused:
+  // the drain re-visits after the conversation closes.
+  if (liveZcodeSids(server).has(sessionId)) {
+    answer({ disposition: "blocked", reason: "session is live" });
+    return;
+  }
+  // Workspace binding, fail closed (item 7): the EXECUTING bridge recomputes
+  // the session's CURRENT tasks-index attribution and refuses when it
+  // differs from the intent's, is missing, or is unreadable. NO fallback to
+  // the bridge cwd — the upstream identity check alone can pass for a
+  // workspace the intent was never authorized against.
+  const currentWorkspace = await taskWorkspacePath(sessionId);
+  if (!currentWorkspace) {
+    const a = { disposition: "unavailable" as const, reason: "workspace attribution unavailable" };
+    recordOutcome(a.disposition, a.reason);
+    answer(a);
+    return;
+  }
+  if (currentWorkspace !== body.workspacePath) {
+    const a = { disposition: "terminal" as const, reason: "workspace attribution changed" };
+    recordOutcome(a.disposition, a.reason);
+    answer(a);
+    return;
+  }
+  // Reconcile mode (entry state, read before anything writes): the previous
+  // outcome was `unconfirmed` — reconcile FIRST (READ-ONLY), never a blind
+  // retry (items 5 + 10). A reconcile never re-creates a tombstone either:
+  // the tombstone from the intent's own enqueue stands, and a completed
+  // purge's removed row must not be resurrected as a zombie.
+  const entryKey = purgeEntryKey(body.workspacePath, sessionId);
+  const reconcile = readPurgeEntry(entryKey)?.awaitingReconcile === true;
+  if (!reconcile) {
+    // Hide before destroy, every time (the hub applied the tombstone at
+    // enqueue; this re-asserts it at execution — idempotent, and the only
+    // tombstone a row-less session ever gets). A failed tombstone write is
+    // fail-closed: never destroy bytes a tombstone could not hide.
+    const tombstoned = await softDeleteTask({
+      taskId: sessionId,
+      workspacePath: body.workspacePath,
+    });
+    if (!tombstoned) {
+      const a = { disposition: "unavailable" as const, reason: "tombstone unavailable" };
+      recordOutcome(a.disposition, a.reason);
+      answer(a);
+      return;
+    }
+  }
+  const previewOutcome = await runDeletionPreview(server, sessionId, body.workspacePath, reconcile);
+  if (previewOutcome.kind === "answer") {
+    const a = previewOutcome.answer;
+    if (a.disposition) recordOutcome(a.disposition, a.reason);
+    answer(a);
+    return;
+  }
+  if (reconcile) {
+    // Reconcile dispatches NEVER execute (read-only, item 10). The revision
+    // proves the data is still present — the earlier execute did not
+    // complete — so the retry is INFORMED: the hub re-dispatches an execute
+    // at once.
+    answer({ executeReady: true, reason: "data still present after reconcile" });
+    return;
+  }
+  // Destructive execute, serialized against tombstone revival: the
+  // purge-queue store's file lock is held across the generation re-check,
+  // the execute and the disposition record (item 8). A revival bump can
+  // only linearize before this lock is acquired (caught by the re-check →
+  // terminal) or after the execute (a no-op on destroyed bytes).
+  const outcome = await runInPurgeQueueLock(
+    async ({ read, write }) => {
+      const store = read();
+      const key = purgeEntryKey(body.workspacePath, sessionId);
+      const entry = store.entries[key];
+      // Fencing (item 9): the claim must still be the current one, and the
+      // dispatch's generation binding must match the entry it claims. A
+      // superseded or stale-bound dispatch is refused BEFORE any destructive
+      // act — a re-authorized merge (new generation) voids an in-flight old
+      // dispatch instead of letting it execute the stale intent.
+      if (
+        !entry ||
+        entry.claim?.token !== body.claimToken ||
+        entry.claim.operationId !== body.operationId ||
+        entry.generation !== body.generation
+      ) {
+        return { kind: "superseded" as const };
+      }
+      // Generation re-check (item 8): the intent's generation must still be
+      // the session's CURRENT deletion generation. Stale = the session was
+      // reopened (revival bumped it) — terminal, never a retry.
+      if ((store.generations[sessionId] ?? 0) !== entry.generation) {
+        entry.disposition = {
+          outcome: "terminal",
+          reason: "deletion generation stale (session reopened)",
+          operationId: body.operationId,
+          at: Date.now(),
+        };
+        entry.updatedAt = Date.now();
+        write(store);
+        warn(
+          `purge-queue: queued purge of ${sessionId.slice(0, 8)} rejected — deletion generation stale (session reopened)`,
+        );
+        return {
+          kind: "answer" as const,
+          answer: {
+            disposition: "terminal" as const,
+            reason: "deletion generation stale (session reopened)",
+          },
+        };
+      }
+      try {
+        const resp = await backendRequest(server, "v4/storage/sessionData/deletionExecute", {
+          sessionId,
+          workspace: { workspacePath: body.workspacePath },
+          revision: previewOutcome.revision,
+          // The claim's durable operation identity: upstream dedups a
+          // re-dispatch of the same intent by it (item 9).
+          operationId: body.operationId,
+        });
+        if (resp.error) {
+          const reason = `execute failed: ${resp.error.message ?? "unknown"}`;
+          entry.disposition = {
+            outcome: "unavailable",
+            reason,
+            operationId: body.operationId,
+            at: Date.now(),
+          };
+          entry.updatedAt = Date.now();
+          write(store);
+          return {
+            kind: "answer" as const,
+            answer: { disposition: "unavailable" as const, reason },
+          };
+        }
+        const result = (resp.result ?? {}) as DeletionResult;
+        if (result.status === "deleted") {
+          await deleteTaskRows([sessionId]);
+          entry.disposition = {
+            outcome: "completed",
+            operationId: body.operationId,
+            at: Date.now(),
+          };
+          entry.updatedAt = Date.now();
+          write(store);
+          log(
+            `remote: session ${sessionId.slice(0, 8)} purged via queued intent (v4 deletion face)`,
+          );
+          return { kind: "answer" as const, answer: { disposition: "completed" as const } };
+        }
+        if (result.status === "incomplete") {
+          // Admitted but some files failed — upstream keeps the deletion
+          // receipt and a RETRY completes it (receipt-aware, item 5); the
+          // tombstone hides the session meanwhile.
+          const reason = `incomplete: ${result.reason ?? "unknown"}`;
+          entry.disposition = {
+            outcome: "incomplete",
+            reason,
+            operationId: body.operationId,
+            at: Date.now(),
+          };
+          entry.updatedAt = Date.now();
+          write(store);
+          warn(
+            `purge-queue: queued purge of ${sessionId.slice(0, 8)} incomplete: ${result.reason ?? "unknown"}`,
+          );
+          return {
+            kind: "answer" as const,
+            answer: { disposition: "incomplete" as const, reason },
+          };
+        }
+        const reason = result.reason ?? result.status ?? "unknown";
+        entry.disposition = {
+          outcome: "blocked",
+          reason,
+          operationId: body.operationId,
+          at: Date.now(),
+        };
+        entry.updatedAt = Date.now();
+        write(store);
+        return { kind: "answer" as const, answer: { disposition: "blocked" as const, reason } };
+      } catch (e) {
+        // The outcome is UNKNOWN (timeout or lost reply AFTER a possible
+        // dispatch) — `unconfirmed`: reconcile first, never a blind retry.
+        const reason = `execute lost: ${e instanceof Error ? e.message : String(e)}`;
+        entry.disposition = {
+          outcome: "unconfirmed",
+          reason,
+          operationId: body.operationId,
+          at: Date.now(),
+        };
+        entry.updatedAt = Date.now();
+        write(store);
+        warn(`purge-queue: queued purge of ${sessionId.slice(0, 8)} unconfirmed: ${reason}`);
+        return { kind: "answer" as const, answer: { disposition: "unconfirmed" as const, reason } };
+      }
+    },
+    { lockMaxWaitMs: QUEUED_EXECUTE_LOCK_WAIT_MS },
+  );
+  if (outcome === undefined) {
+    // The store lock never came up (another bridge's execute holds it past
+    // the wait, or a disk failure) — retryable, nothing destructive ran.
+    answer({ disposition: "unavailable", reason: "purge queue lock busy" });
+    return;
+  }
+  if (outcome.kind === "superseded") {
+    sendText(res, 409, "claim superseded");
+    return;
+  }
+  answer(outcome.answer);
+}
+
+/**
+ * Build the /sessions/{id}/purge-queued request handler for the loopback
+ * endpoint — the queued-purge capability route (proposal 0005). Async
+ * failures degrade to a status code, never into the event loop.
+ */
+export function createSessionPurgeQueuedHandler(
+  server: ZcodeAcpServer,
+): (req: IncomingMessage, res: ServerResponse, sessionId: string) => void {
+  return (req, res, sessionId) => {
+    if (req.method !== "POST") {
+      sendText(res, 405, "method not allowed");
+      return;
+    }
+    void handleQueuedPurge(server, req, res, sessionId).catch((e: unknown) => {
+      warn(
+        `remote: queued purge of ${sessionId.slice(0, 8)} handler failed: ` +
+          `${e instanceof Error ? e.message : String(e)}`,
+      );
       if (res.headersSent) res.destroy();
       else sendText(res, 500, "internal error");
     });

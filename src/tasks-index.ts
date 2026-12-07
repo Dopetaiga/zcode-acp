@@ -610,6 +610,15 @@ export async function deleteTaskRows(
  *
  * Returns the number of rows revived (0 when there is nothing to revive, no
  * index, or the write fails — best-effort, never throws).
+ *
+ * Deletion generations (proposal 0005 item 8): every row this function flips
+ * is a REOPEN — the durable purge queue must learn about it or a queued
+ * purge intent could destroy the reopened conversation's bytes. The sids the
+ * revival WOULD flip are therefore bumped in the purge-queue store BEFORE
+ * the flip (fail-safe ordering: a crash between the two leaves a bumped
+ * generation and a standing tombstone — a valid intent may be rejected and
+ * re-requested — never a revived session purged), and a bump that cannot
+ * persist skips the whole revival.
  */
 export async function reviveTombstonesOnActivity(
   opts: {
@@ -650,6 +659,47 @@ export async function reviveTombstonesOnActivity(
           gone = new Set(); // no verdict — revive blindly (pre-#376 behavior)
         }
         if (gone.size) await retireTasks([...gone], dbPath);
+      }
+    }
+    // Deletion-generation bump BEFORE the flip (see the doc comment): the
+    // sids the revival is about to flip, bumped in the shared purge-queue
+    // store; a failed bump skips the revival entirely (flip-without-bump is
+    // the one ordering that could get a reopened conversation destroyed).
+    const revivalCandidates = await withSqliteRetry((con) => {
+      const ids: string[] = [];
+      if (opts.workspacePath) {
+        const visible = con
+          .prepare(
+            "SELECT COUNT(*) AS n FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0",
+          )
+          .get(opts.workspacePath) as { n: number } | undefined;
+        if ((visible?.n ?? 0) === 0) {
+          const rows = con
+            .prepare(
+              "SELECT task_id AS id FROM tasks WHERE workspace_path=? AND deleted=1 AND archived=0",
+            )
+            .all(opts.workspacePath) as Array<{ id: unknown }>;
+          for (const r of rows) if (typeof r.id === "string" && r.id) ids.push(r.id);
+        }
+      }
+      if (opts.taskId) {
+        const row = con
+          .prepare("SELECT deleted AS d, archived AS a FROM tasks WHERE task_id=?")
+          .get(opts.taskId) as { d: unknown; a: unknown } | undefined;
+        if (row?.d === 1 && row?.a === 0) ids.push(opts.taskId);
+      }
+      return ids;
+    }, dbPath);
+    const revivalIds = revivalCandidates ?? [];
+    if (revivalIds.length > 0) {
+      const { bumpDeletionGenerations } = await import("./remote/purge-queue.js");
+      const bumped = await bumpDeletionGenerations(revivalIds).catch(() => false);
+      if (!bumped) {
+        warn(
+          `tasks-index tombstone revival skipped: deletion-generation bump failed ` +
+            `(${revivalIds.length} session(s))`,
+        );
+        return 0;
       }
     }
     const revived = await withSqliteRetry((con) => {

@@ -33,7 +33,10 @@ import { readCodeFingerprint } from "./code-fingerprint.js";
 import { createFileHandler } from "./file-endpoint.js";
 import { envWithLoginShell } from "./login-shell-env.js";
 import { createSessionCloseHandler } from "./session-close-endpoint.js";
-import { createSessionDeleteHandler } from "./session-delete-endpoint.js";
+import {
+  createSessionDeleteHandler,
+  createSessionPurgeQueuedHandler,
+} from "./session-delete-endpoint.js";
 import { createPushTestHandler } from "./push-test-endpoint.js";
 import { createSessionListHandler } from "./session-list-endpoint.js";
 import { createSessionRenameHandler } from "./session-rename-endpoint.js";
@@ -259,6 +262,7 @@ export async function startRemoteEndpoint(
   const pushTestHandler = createPushTestHandler(server);
   const sessionRenameHandler = createSessionRenameHandler(server);
   const sessionDeleteHandler = createSessionDeleteHandler(server);
+  const sessionPurgeQueuedHandler = createSessionPurgeQueuedHandler(server);
   const sessionListHandler = createSessionListHandler(server);
 
   const httpServer = createServer((req, res) => {
@@ -266,6 +270,7 @@ export async function startRemoteEndpoint(
     const closeMatch = path.match(/^\/sessions\/([^/]+)\/close$/);
     const renameMatch = path.match(/^\/sessions\/([^/]+)\/rename$/);
     const deleteMatch = path.match(/^\/sessions\/([^/]+)\/delete$/);
+    const purgeQueuedMatch = path.match(/^\/sessions\/([^/]+)\/purge-queued$/);
     // Settings lives under a prefix so the routes above stay unambiguous, and
     // so the hub can strip the same prefix when it re-serves them (ADR-0025).
     if (path === "/acp") acpHttpHandler(req, res);
@@ -276,6 +281,7 @@ export async function startRemoteEndpoint(
     else if (closeMatch) sessionCloseHandler(req, res, closeMatch[1]!);
     else if (renameMatch) sessionRenameHandler(req, res, renameMatch[1]!);
     else if (deleteMatch) sessionDeleteHandler(req, res, deleteMatch[1]!);
+    else if (purgeQueuedMatch) sessionPurgeQueuedHandler(req, res, purgeQueuedMatch[1]!);
     else if (path === "/sessions") sessionListHandler(req, res);
     else {
       res.writeHead(404, { "Content-Type": "text/plain" });
@@ -373,6 +379,12 @@ export async function startRemoteEndpoint(
     // not be routed to it (`bridgeRunsStaleCode` in hub-server.ts). Null on a
     // build without the fingerprint step — the hub then falls back to version/mtime.
     ...(processCodeFingerprint ? { codeFingerprint: processCodeFingerprint } : {}),
+    // Queued-purge capability (proposal 0005): this build serves the
+    // /sessions/{sid}/purge-queued route, so the hub's durable purge queue
+    // may dispatch queued destructive requests here. Older bridges omit the
+    // flag and are never selected — a legacy handler would ignore the queued
+    // binding fields and run an unguarded purge.
+    queuedPurge: true,
   });
 
   const spawnHub = async (): Promise<void> => {

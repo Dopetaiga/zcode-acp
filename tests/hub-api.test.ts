@@ -54,6 +54,11 @@ vi.mock("../src/tasks-index.js", async (importOriginal) => {
 });
 
 import { resetQuotaCacheForTest, startHub, type HubHandle } from "../src/remote/hub-server.js";
+import {
+  readPurgeEntry,
+  purgeEntryKey,
+  resetPurgeQueueForTest,
+} from "../src/remote/purge-queue.js";
 
 const TOKEN = "test-hub-token";
 const BASE_PORT = 18400; // bridge ports start here; ephemeral hub uses port 0
@@ -482,11 +487,16 @@ describe("hub project/session delete", () => {
     expect(seen).toEqual(["POST /sessions/s1/delete"]);
   });
 
-  describe("POST /api/projects/delete {purge:true} (#376)", () => {
+  describe("POST /api/projects/delete {purge:true} (#376, intent-first per proposal 0005)", () => {
     const PROJECT = "/Users/dev/Develop/demo";
+
+    beforeEach(() => {
+      resetPurgeQueueForTest();
+    });
 
     afterEach(() => {
       vi.unstubAllEnvs();
+      resetPurgeQueueForTest();
     });
 
     it("refuses purge while the machine is not armed — no tombstones either", async () => {
@@ -556,12 +566,23 @@ describe("hub project/session delete", () => {
         ok: boolean;
         deletedTasks: number;
         purged: string[];
+        queuedIds: string[];
+        dispositions: Array<{ id: string; disposition: string; reason?: string }>;
         skipped: Array<{ id: string; reason: string }>;
       };
       expect(body.ok).toBe(true);
       expect(body.deletedTasks).toBe(2);
       expect(body.purged.sort()).toEqual(["s1", "s3"]);
-      expect(body.skipped).toEqual([{ id: "s2", reason: "running" }]);
+      // Proposal 0005: every id answers with a machine-readable disposition,
+      // and a blocked relay leaves the intent durably queued (the drain
+      // re-visits) instead of a lost one-off skip.
+      expect(body.queuedIds).toEqual(["s2"]);
+      expect([...body.dispositions].sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+        { id: "s1", disposition: "completed" },
+        { id: "s2", disposition: "blocked", reason: "running" },
+        { id: "s3", disposition: "completed" },
+      ]);
+      expect(body.skipped).toEqual([]);
       // Every relay carried the purge opt-in.
       expect(relays.map((r) => r.path).sort()).toEqual([
         "/sessions/s1/delete",
@@ -573,11 +594,21 @@ describe("hub project/session delete", () => {
       expect(tasksIndexMock.workspaceDeletes).toEqual([
         { workspacePath: PROJECT, dbPath: undefined },
       ]);
+      // The queue store mirrors the outcomes: completed ids removed, the
+      // blocked one retained (attempt burned, claim released).
+      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s1"))).toBeUndefined();
+      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s3"))).toBeUndefined();
+      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s2"))).toMatchObject({
+        attempts: 1,
+        tombstoneApplied: true,
+      });
+      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s2"))?.claim).toBeUndefined();
     });
 
     it("purge with no ids stays a plain tombstone (no serve bridge needed)", async () => {
       vi.stubEnv("ZCODE_ACP_DELETE_PURGE", "1");
       tasksIndexMock.workspaces = [{ workspacePath: PROJECT, sessions: 1, lastActive: 1 }];
+      tasksIndexMock.taskIds = [];
       const hub = await startTestHub();
       const res = await fetch(`http://127.0.0.1:${hub.port}/api/projects/delete`, {
         method: "POST",
@@ -589,6 +620,8 @@ describe("hub project/session delete", () => {
         ok: true,
         deletedTasks: 1,
         purged: [],
+        queued: 0,
+        queuedIds: [],
         skipped: [],
       });
     });
@@ -625,14 +658,26 @@ describe("hub project/session delete", () => {
         ok: boolean;
         deletedTasks: number;
         purged: string[];
+        queued: number;
+        queuedIds: string[];
         skipped: Array<{ id: string; reason: string }>;
         warning?: string;
       };
       expect(body.ok).toBe(true);
       expect(body.deletedTasks).toBe(1);
       expect(body.purged).toEqual([]);
-      expect(body.skipped).toEqual([{ id: "s1", reason: "no serve bridge" }]);
-      expect(body.warning).toMatch(/no serve bridge/);
+      // Proposal 0005: the unreachable bridge no longer loses the purge —
+      // the intent stands DURABLY and the drain completes it when a bridge
+      // for the workspace next exists.
+      expect(body.queued).toBe(1);
+      expect(body.queuedIds).toEqual(["s1"]);
+      expect(body.skipped).toEqual([]);
+      expect(body.warning).toMatch(/queued durably/);
+      // The write-ahead left the intent with its tombstone phase applied.
+      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s1"))).toMatchObject({
+        tombstoneApplied: true,
+        armed: true,
+      });
     });
 
     it("reports ids past the per-request cap as skipped — never a silent truncation", async () => {

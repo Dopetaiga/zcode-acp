@@ -466,6 +466,19 @@ function makeStatement(sql: string) {
       },
     };
   }
+  // SELECT deleted AS d, archived AS a FROM tasks WHERE task_id=?
+  // (reviveTombstonesOnActivity's revival candidates — proposal 0005's
+  // generation bump needs the exact tombstone rows a revival would flip)
+  if (/^SELECT deleted AS d, archived AS a FROM tasks/i.test(sql)) {
+    return {
+      get(taskId: string) {
+        for (const r of rows.values()) {
+          if (r.task_id === taskId) return { d: r.deleted, a: r.archived } as const;
+        }
+        return undefined;
+      },
+    };
+  }
   throw new Error(`unexpected SQL in tasks-index test fake: ${sql}`);
 }
 
