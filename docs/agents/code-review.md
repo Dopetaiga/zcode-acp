@@ -16,6 +16,13 @@ provider `openai-responses` / `gpt-6.2-sol`; verify with `ocr llm test`).
 Sequence: implement/revise → **commit → review → triage findings** →
 (fix → follow-up commit or amend) → PR.
 
+PR titles follow ONE format (fixed convention): after the PR is created
+and its number is known, rename it to
+`<PR number> | <concise description in Chinese>` — pipe-separated,
+e.g. `452 | 后端退出可观测性与 pending-work 信号扩展`. The initial
+create-time title can be anything; the rename is part of the flow, not
+optional.
+
 Before ANY review run, check what LEAVES THE MACHINE (the review sends
 its full input to the configured LLM provider): the diff, whole-file
 scan copies, and free-form `--background` text can carry credentials,
