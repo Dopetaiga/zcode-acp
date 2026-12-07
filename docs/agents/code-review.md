@@ -18,10 +18,13 @@ Sequence: implement/revise → **commit → review → triage findings** →
 
 PR titles follow ONE format (fixed convention): after the PR is created
 and its number is known, rename it to
-`<PR number> | <concise description in Chinese>` — pipe-separated,
-e.g. `452 | 后端退出可观测性与 pending-work 信号扩展`. The initial
-create-time title can be anything; the rename is part of the flow, not
-optional.
+`<PR number> | <concise description in Chinese> | ocr:<session-id>` —
+pipe-separated, description in Chinese, with the OpenCodeReview session
+id of the review that cleared the PR's head commit,
+e.g. `452 | 后端退出可观测性与 pending-work 信号扩展 | ocr:bf892a94`.
+Short or long session ids are both acceptable (use the one the review
+run printed). The initial create-time title can be anything; the rename
+is part of the flow, not optional.
 
 Before ANY review run, check what LEAVES THE MACHINE (the review sends
 its full input to the configured LLM provider): the diff, whole-file
