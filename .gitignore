@@ -36,3 +36,4 @@ mise.local.toml
 # keep reports/receipts invisible.
 .ocr-tmp/*
 !.ocr-tmp/*.ts
+.ocr-reports/

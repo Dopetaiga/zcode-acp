@@ -351,12 +351,15 @@ export async function updateSessionTitle(
  * minimal tombstone row first — INSERT OR IGNORE never touches an existing
  * row's title/overrides; the UPDATE then flips the flag (idempotent).
  */
-export async function softDeleteTask(opts: {
-  taskId: string;
-  workspacePath: string;
-  title?: string;
-}): Promise<boolean> {
-  if (!existsSync(TASKS_INDEX_PATH)) return false;
+export async function softDeleteTask(
+  opts: {
+    taskId: string;
+    workspacePath: string;
+    title?: string;
+  },
+  dbPath: string = TASKS_INDEX_PATH,
+): Promise<boolean> {
+  if (!existsSync(dbPath)) return false;
   const nowMs = Date.now();
   const { providerId, modelRef } = resolveProviderModel();
   const title = (opts.title ?? "").trim().slice(0, 80) || "deleted session";
@@ -414,7 +417,7 @@ export async function softDeleteTask(opts: {
         .prepare("UPDATE tasks SET deleted=1, updated_at=? WHERE task_id=? AND deleted=0")
         .run(nowMs, opts.taskId);
       return true;
-    });
+    }, dbPath);
     // null = node:sqlite unavailable (withSqliteRetry ran nothing) — the
     // tombstone was NOT written; never report success (503 at the endpoint).
     return result ?? false;
@@ -613,12 +616,15 @@ export async function deleteTaskRows(
  *
  * Deletion generations (proposal 0005 item 8): every row this function flips
  * is a REOPEN — the durable purge queue must learn about it or a queued
- * purge intent could destroy the reopened conversation's bytes. The sids the
- * revival WOULD flip are therefore bumped in the purge-queue store BEFORE
- * the flip (fail-safe ordering: a crash between the two leaves a bumped
- * generation and a standing tombstone — a valid intent may be rejected and
- * re-requested — never a revived session purged), and a bump that cannot
- * persist skips the whole revival.
+ * purge intent could destroy the reopened conversation's bytes. Selection,
+ * the durable bump, and the flip run as ONE critical section under the
+ * purge-queue store's own lock, and the flip touches only the exact bumped
+ * ids (a fresh intent can then only record BEFORE the bump — a generation it
+ * correctly reads as stale — or AFTER the flip, when the session is already
+ * visible again). Fail-safe ordering survives even a crash between the two:
+ * a bumped generation and a standing tombstone may reject a valid intent
+ * (re-request it) — never let a revived session be purged — and a bump that
+ * cannot persist skips the whole revival.
  */
 export async function reviveTombstonesOnActivity(
   opts: {
@@ -661,79 +667,88 @@ export async function reviveTombstonesOnActivity(
         if (gone.size) await retireTasks([...gone], dbPath);
       }
     }
-    // Deletion-generation bump BEFORE the flip (see the doc comment): the
-    // sids the revival is about to flip, bumped in the shared purge-queue
-    // store; a failed bump skips the revival entirely (flip-without-bump is
-    // the one ordering that could get a reopened conversation destroyed).
-    const revivalCandidates = await withSqliteRetry((con) => {
-      const ids: string[] = [];
-      if (opts.workspacePath) {
-        const visible = con
-          .prepare(
-            "SELECT COUNT(*) AS n FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0",
-          )
-          .get(opts.workspacePath) as { n: number } | undefined;
-        if ((visible?.n ?? 0) === 0) {
-          const rows = con
-            .prepare(
-              "SELECT task_id AS id FROM tasks WHERE workspace_path=? AND deleted=1 AND archived=0",
-            )
-            .all(opts.workspacePath) as Array<{ id: unknown }>;
-          for (const r of rows) if (typeof r.id === "string" && r.id) ids.push(r.id);
-        }
-      }
-      if (opts.taskId) {
-        const row = con
-          .prepare("SELECT deleted AS d, archived AS a FROM tasks WHERE task_id=?")
-          .get(opts.taskId) as { d: unknown; a: unknown } | undefined;
-        if (row?.d === 1 && row?.a === 0) ids.push(opts.taskId);
-      }
-      return ids;
-    }, dbPath);
-    const revivalIds = revivalCandidates ?? [];
-    if (revivalIds.length > 0) {
-      const { bumpDeletionGenerations } = await import("./remote/purge-queue.js");
-      const bumped = await bumpDeletionGenerations(revivalIds).catch(() => false);
-      if (!bumped) {
-        warn(
-          `tasks-index tombstone revival skipped: deletion-generation bump failed ` +
-            `(${revivalIds.length} session(s))`,
-        );
-        return 0;
-      }
-    }
-    const revived = await withSqliteRetry((con) => {
-      let flipped = 0;
-      const now = Date.now();
-      if (opts.workspacePath) {
-        const visible = con
-          .prepare(
-            "SELECT COUNT(*) AS n FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0",
-          )
-          .get(opts.workspacePath) as { n: number } | undefined;
-        if ((visible?.n ?? 0) === 0) {
-          flipped += Number(
-            con
-              .prepare(
-                "UPDATE tasks SET deleted=0, updated_at=? " +
-                  "WHERE workspace_path=? AND deleted=1 AND archived=0",
-              )
-              .run(now, opts.workspacePath).changes,
+    // Deletion-generation bump BEFORE the flip (see the doc comment), now as
+    // ONE critical section under the purge-queue store's own lock (item 8):
+    // selection → durable bump → flip. Releasing the lock between bump and
+    // flip let a fresh intent record the POST-bump generation in the gap and
+    // later purge the reopened session; and the old broad workspace UPDATE
+    // could flip a row that became tombstoned after the candidate query —
+    // without any bump. The flip therefore touches only the exact ids whose
+    // generations were bumped; a row tombstoned after selection waits for
+    // the next pass and its own bump (fail-safe, same direction as every
+    // ordering here).
+    const { runInPurgeQueueLock, bumpGenerationsInStore } = await import("./remote/purge-queue.js");
+    const outcome = await runInPurgeQueueLock(
+      async ({ read, write }): Promise<{ flipped?: number; bumpFailed?: number }> => {
+        // Selection INSIDE the lock: anything tombstoned after this instant
+        // is a later pass's problem (and gets its own bump first).
+        const candidates =
+          (await withSqliteRetry((con) => {
+            const ids: string[] = [];
+            if (opts.workspacePath) {
+              const visible = con
+                .prepare(
+                  "SELECT COUNT(*) AS n FROM tasks WHERE workspace_path=? AND deleted=0 AND archived=0",
+                )
+                .get(opts.workspacePath) as { n: number } | undefined;
+              if ((visible?.n ?? 0) === 0) {
+                const rows = con
+                  .prepare(
+                    "SELECT task_id AS id FROM tasks WHERE workspace_path=? AND deleted=1 AND archived=0",
+                  )
+                  .all(opts.workspacePath) as Array<{ id: unknown }>;
+                for (const r of rows) if (typeof r.id === "string" && r.id) ids.push(r.id);
+              }
+            }
+            if (opts.taskId) {
+              const row = con
+                .prepare("SELECT deleted AS d, archived AS a FROM tasks WHERE task_id=?")
+                .get(opts.taskId) as { d: unknown; a: unknown } | undefined;
+              if (row?.d === 1 && row?.a === 0) ids.push(opts.taskId);
+            }
+            return [...new Set(ids)];
+          }, dbPath)) ?? [];
+        if (candidates.length === 0) return { flipped: 0 };
+        // Fail-safe ordering, now atomic with the flip: the bump persists
+        // BEFORE the flip runs; a failed bump skips the revival entirely
+        // (flip-without-bump is the one ordering that could get a reopened
+        // conversation destroyed).
+        const store = read();
+        bumpGenerationsInStore(store, candidates);
+        if (!write(store)) return { bumpFailed: candidates.length };
+        // Flip ONLY the bumped ids; per-row deleted=1 keeps the count honest
+        // when a concurrent writer already revived a row.
+        const flipped = await withSqliteRetry((con) => {
+          let n = 0;
+          const now = Date.now();
+          const stmt = con.prepare(
+            "UPDATE tasks SET deleted=0, updated_at=? WHERE task_id=? AND deleted=1 AND archived=0",
           );
-        }
-      }
-      if (opts.taskId) {
-        flipped += Number(
-          con
-            .prepare(
-              "UPDATE tasks SET deleted=0, updated_at=? WHERE task_id=? AND deleted=1 AND archived=0",
-            )
-            .run(now, opts.taskId).changes,
-        );
-      }
-      return flipped;
-    }, dbPath);
-    return revived ?? 0;
+          for (const sid of candidates) n += Number(stmt.run(now, sid).changes);
+          return n;
+        }, dbPath);
+        if (flipped == null)
+          warn(
+            `tasks-index tombstone revival: flip failed after the generation bump ` +
+              `(${candidates.length} session(s) bumped — fail-safe)`,
+          );
+        return { flipped: flipped ?? 0 };
+      },
+    );
+    if (!outcome) {
+      // Lock failure, or a throw inside the section (sqlite): the bump state
+      // is unknown-but-persisted-or-absent — either way no flip happened.
+      warn("tasks-index tombstone revival skipped: purge-queue critical section failed");
+      return 0;
+    }
+    if (outcome.bumpFailed !== undefined) {
+      warn(
+        `tasks-index tombstone revival skipped: deletion-generation bump failed ` +
+          `(${outcome.bumpFailed} session(s))`,
+      );
+      return 0;
+    }
+    return outcome.flipped ?? 0;
   } catch (e) {
     warn(`tasks-index tombstone revival skipped: ${e instanceof Error ? e.message : String(e)}`);
     return 0;

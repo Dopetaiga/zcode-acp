@@ -30,12 +30,17 @@ vi.mock("../src/quota/ollama-cloud/index.js", () => ({ queryOcUsage: queryOcUsag
 
 // tasks-index surface the delete routes consult. Defaults mirror the real
 // module under a hermetic HOME (no index): no known workspaces, nothing
-// deleted — existing tests behave exactly as before.
+// deleted — existing tests behave exactly as before. The purge flow adds the
+// hub-side attribution gate (taskWorkspacePath, proposal 0005 item 7) and the
+// drain's per-id write-ahead recovery (softDeleteTask); ids absent from the
+// binding map attribute to the demo project (the #376 describe's workspace).
 const tasksIndexMock = vi.hoisted(() => ({
   workspaces: [] as Array<{ workspacePath: string; sessions: number; lastActive: number }>,
   deletedSids: new Set<string>(),
   workspaceDeletes: [] as Array<{ workspacePath: string; dbPath?: string }>,
   taskIds: [] as string[],
+  taskWorkspaceByTaskId: new Map<string, string | null>(),
+  softDeletes: [] as Array<{ taskId: string; workspacePath: string }>,
 }));
 vi.mock("../src/tasks-index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/tasks-index.js")>();
@@ -50,6 +55,14 @@ vi.mock("../src/tasks-index.js", async (importOriginal) => {
         .reduce((n, w) => n + w.sessions, 0);
     },
     workspaceTaskIds: async () => tasksIndexMock.taskIds,
+    taskWorkspacePath: async (taskId: string) =>
+      tasksIndexMock.taskWorkspaceByTaskId.has(taskId)
+        ? (tasksIndexMock.taskWorkspaceByTaskId.get(taskId) ?? null)
+        : "/Users/dev/Develop/demo",
+    softDeleteTask: async (opts: { taskId: string; workspacePath: string }) => {
+      tasksIndexMock.softDeletes.push(opts);
+      return true;
+    },
   };
 });
 
@@ -492,6 +505,8 @@ describe("hub project/session delete", () => {
 
     beforeEach(() => {
       resetPurgeQueueForTest();
+      tasksIndexMock.taskWorkspaceByTaskId = new Map();
+      tasksIndexMock.softDeletes = [];
     });
 
     afterEach(() => {
@@ -511,7 +526,7 @@ describe("hub project/session delete", () => {
       expect(tasksIndexMock.workspaceDeletes).toEqual([]);
     });
 
-    it("tombstones and relays every session's purge through the serve bridge", async () => {
+    it("a legacy-only fleet queues durably — the legacy /delete face never carries a queue-backed intent", async () => {
       vi.stubEnv("ZCODE_ACP_DELETE_PURGE", "1");
       tasksIndexMock.workspaces = [{ workspacePath: PROJECT, sessions: 2, lastActive: 1 }];
       tasksIndexMock.taskIds = ["s1", "s2", "s3"];
@@ -523,11 +538,6 @@ describe("hub project/session delete", () => {
             req.on("data", (c: Buffer) => chunks.push(c));
             req.on("end", () => {
               relays.push({ path: req.url ?? "", body: Buffer.concat(chunks).toString("utf8") });
-              if ((req.url ?? "").endsWith("/s2/delete")) {
-                res.writeHead(409, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ deleted: true, purged: false, reason: "running" }));
-                return;
-              }
               res.writeHead(200, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ ok: true, deleted: true, purged: true }));
             });
@@ -540,7 +550,7 @@ describe("hub project/session delete", () => {
         ({ server }) => new Promise<void>((resolve) => server.close(() => resolve())),
       );
       const hub = await startTestHub();
-      // The serve bridge of THIS workspace — pickServeForNewWork's target.
+      // The workspace's ONLY serve bridge is LEGACY (no queuedPurge flag).
       const reg = await fetch(`http://127.0.0.1:${hub.port}/api/register`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -566,43 +576,32 @@ describe("hub project/session delete", () => {
         ok: boolean;
         deletedTasks: number;
         purged: string[];
+        queued: number;
         queuedIds: string[];
-        dispositions: Array<{ id: string; disposition: string; reason?: string }>;
-        skipped: Array<{ id: string; reason: string }>;
+        warning?: string;
       };
       expect(body.ok).toBe(true);
       expect(body.deletedTasks).toBe(2);
-      expect(body.purged.sort()).toEqual(["s1", "s3"]);
-      // Proposal 0005: every id answers with a machine-readable disposition,
-      // and a blocked relay leaves the intent durably queued (the drain
-      // re-visits) instead of a lost one-off skip.
-      expect(body.queuedIds).toEqual(["s2"]);
-      expect([...body.dispositions].sort((a, b) => a.id.localeCompare(b.id))).toEqual([
-        { id: "s1", disposition: "completed" },
-        { id: "s2", disposition: "blocked", reason: "running" },
-        { id: "s3", disposition: "completed" },
-      ]);
-      expect(body.skipped).toEqual([]);
-      // Every relay carried the purge opt-in.
-      expect(relays.map((r) => r.path).sort()).toEqual([
-        "/sessions/s1/delete",
-        "/sessions/s2/delete",
-        "/sessions/s3/delete",
-      ]);
-      expect(relays.every((r) => r.body === '{"purge":true}')).toBe(true);
-      // The tombstones applied regardless of per-id purge outcomes.
+      expect(body.purged).toEqual([]);
+      // Capability gate (item 2): the intents are DURABLY QUEUED, never
+      // downgraded onto the legacy face — it carries no claim/generation
+      // binding, so a destructive request through it would be unfenced.
+      expect(body.queued).toBe(3);
+      expect(body.queuedIds).toEqual(["s1", "s2", "s3"]);
+      expect(body.warning).toMatch(/queued durably/);
+      // The legacy bridge saw NOTHING.
+      expect(relays).toEqual([]);
+      // The write-ahead left durable intents with their tombstone phase
+      // applied (attempts untouched — incapability never burns one).
+      for (const sid of ["s1", "s2", "s3"]) {
+        expect(readPurgeEntry(purgeEntryKey(PROJECT, sid))).toMatchObject({
+          tombstoneApplied: true,
+          armed: true,
+        });
+      }
       expect(tasksIndexMock.workspaceDeletes).toEqual([
         { workspacePath: PROJECT, dbPath: undefined },
       ]);
-      // The queue store mirrors the outcomes: completed ids removed, the
-      // blocked one retained (attempt burned, claim released).
-      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s1"))).toBeUndefined();
-      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s3"))).toBeUndefined();
-      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s2"))).toMatchObject({
-        attempts: 1,
-        tombstoneApplied: true,
-      });
-      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s2"))?.claim).toBeUndefined();
     });
 
     it("purge with no ids stays a plain tombstone (no serve bridge needed)", async () => {
@@ -688,10 +687,23 @@ describe("hub project/session delete", () => {
       const bridge = track(
         await new Promise<{ server: Server; port: number }>((resolve) => {
           const server = createServer((req, res) => {
-            req.resume();
-            relayed++;
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: true, deleted: true, purged: true }));
+            const chunks: Buffer[] = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+              relayed++;
+              // The CAPABLE queued-purge face (the only face a queue-backed
+              // intent rides); the answer echoes the operation identity.
+              let opId: unknown;
+              try {
+                opId = (
+                  JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>
+                )["operationId"];
+              } catch {
+                opId = undefined;
+              }
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: true, disposition: "completed", operationId: opId }));
+            });
           });
           server.listen(0, "127.0.0.1", () => {
             const addr = server.address();
@@ -711,6 +723,7 @@ describe("hub project/session delete", () => {
             origin: "serve",
             port: bridge.port,
             pid: 4242,
+            queuedPurge: true,
           }),
         ),
       });
@@ -724,15 +737,20 @@ describe("hub project/session delete", () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as {
         purged: string[];
+        queuedIds: string[];
         skipped: Array<{ id: string; reason: string }>;
       };
-      // Only the first 200 ids were relayed…
+      // Only the first 200 ids were relayed (through the queued route)…
       expect(relayed).toBe(200);
       expect(body.purged).toHaveLength(200);
+      expect(body.queuedIds).toEqual([]);
       // …and the overflow is REPORTED, so the client knows bytes remain.
       expect(body.skipped).toEqual([
         { id: "s200", reason: expect.stringContaining("purge request cap") },
       ]);
+      // Completed relays consumed their entries; the overflow was never queued.
+      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s0"))).toBeUndefined();
+      expect(readPurgeEntry(purgeEntryKey(PROJECT, "s200"))).toBeUndefined();
     });
   });
 });

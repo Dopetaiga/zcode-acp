@@ -273,15 +273,22 @@ describe("purge queue store — claim fencing and reclaim (item 9)", () => {
     expect(readPurgeEntry(key(SIDs[0]!))?.claim?.token).toBe(first!.token);
   });
 
-  it("a claim whose disposition was recorded is KNOWN settled — reclaimable at once", async () => {
+  it("a claim whose disposition was recorded is KNOWN settled — consumed, not stolen", async () => {
     await recordPurgeIntents([{ workspacePath: WS, sid: SIDs[0]!, armed: true }]);
     const first = await claimPurgeEntry(key(SIDs[0]!));
-    // A dispatcher died after the bridge recorded the outcome.
+    // The bridge recorded the outcome for this claim.
     await recordPurgeDisposition(key(SIDs[0]!), first!.token, "blocked", "running");
-    const second = await claimPurgeEntry(key(SIDs[0]!));
-    expect(second).toBeDefined();
-    // The durable operation identity is REUSED on reclaim — upstream dedups.
-    expect(second!.operationId).toBe(first!.operationId);
+    // The next claim attempt CONSUMES the recorded outcome instead of
+    // re-dispatching over it (a settled claim is never stolen mid-flight).
+    expect(await claimPurgeEntry(key(SIDs[0]!))).toBeUndefined();
+    const entry = readPurgeEntry(key(SIDs[0]!));
+    expect(entry?.claim).toBeUndefined();
+    expect(entry?.disposition).toBeUndefined();
+    // The recorded outcome took effect: the blocked attempt armed the backoff.
+    expect(entry!.nextEligibleAt).toBeGreaterThan(Date.now());
+    // The durable operation identity SURVIVES claim consumption — upstream
+    // dedup keeps covering this intent's later re-dispatches.
+    expect(entry?.operationId).toBe(first!.operationId);
   });
 
   it("a dead holder's claim is reclaimable only past the dead grace", async () => {
@@ -312,14 +319,27 @@ describe("purge queue store — claim fencing and reclaim (item 9)", () => {
     expect(await claimPurgeEntry(key(SIDs[0]!))).toBeDefined();
   });
 
-  it("a hub restart mid-relay: the sweep consumes the settled claim the bridge recorded", async () => {
+  it("a hub restart mid-relay: the sweep settles only an ABANDONED settled claim", async () => {
     await recordPurgeIntents([{ workspacePath: WS, sid: SIDs[0]!, armed: true }]);
     await markPurgeTombstonesApplied([key(SIDs[0]!)]);
     const claim = await claimPurgeEntry(key(SIDs[0]!));
-    // The bridge recorded `completed`; the dispatching hub died before consuming.
+    // The bridge recorded `completed`; the dispatching hub is still ALIVE
+    // (young claim) — the sweep must leave the outcome for the dispatcher's
+    // own consume, or the request would see its completion vanish.
     await recordPurgeDisposition(key(SIDs[0]!), claim!.token, "completed");
-    const swept = await consumeSettledPurgeEntries();
-    expect(swept).toBe(1);
+    expect(await consumeSettledPurgeEntries()).toBe(0);
+    expect(readPurgeEntry(key(SIDs[0]!))?.disposition).toBeDefined();
+    // The dispatcher died mid-relay: past the dead grace the claim is
+    // abandoned and the sweep settles the recorded outcome.
+    await withPurgeEntry(
+      key(SIDs[0]!),
+      (e) =>
+        e && {
+          ...e,
+          claim: { ...e.claim!, pid: DEAD_PID, at: Date.now() - PURGE_CLAIM_DEAD_MS - 1 },
+        },
+    );
+    expect(await consumeSettledPurgeEntries()).toBe(1);
     expect(readPurgeEntry(key(SIDs[0]!))).toBeUndefined();
     // A second sweep is a no-op.
     expect(await consumeSettledPurgeEntries()).toBe(0);
@@ -412,7 +432,12 @@ describe("purge queue store — reconcile wait clearing", () => {
     const entry = readPurgeEntry(key(SIDs[0]!));
     expect(entry?.awaitingReconcile).toBeUndefined();
     expect(entry!.nextEligibleAt).toBeLessThanOrEqual(Date.now());
-    // The claim survives the clear (the dispatcher settles it afterwards).
-    expect(entry?.claim?.token).toBe(claim!.token);
+    // The claim is RELEASED for the informed re-claim (executeReady is a
+    // fenced transition — leaving the claim held would strand the intent
+    // behind a claimPurgeEntry refusal).
+    expect(entry?.claim).toBeUndefined();
+    // The durable operation identity survives the release — the re-claim
+    // re-arms execution under the SAME identity (upstream dedup).
+    expect(entry?.operationId).toBe(claim!.operationId);
   });
 });

@@ -73,6 +73,8 @@ export interface PurgeDispositionRecord {
   reason?: string;
   /** The claim this disposition settles (fencing: first-wins per claim). */
   operationId: string;
+  /** The intent generation the settled dispatch was bound to (item 8). */
+  generation?: number;
   at: number;
 }
 
@@ -119,6 +121,13 @@ export interface PurgeQueueEntry {
    */
   claim?: { token: string; operationId: string; pid: number; at: number };
   /**
+   * The intent's durable operation identity, kept BEYOND the claim that used
+   * it: consuming a claim must not drop the only persisted copy, or the next
+   * dispatch would execute under a fresh id and upstream's dedup could no
+   * longer recognize a possible earlier execution of the same intent.
+   */
+  operationId?: string;
+  /**
    * Settled outcome of the current claim, recorded by the executing bridge
    * inside its critical section (survives a hub death) or by the hub from
    * the relay answer. Fenced by token; first-wins per claim.
@@ -136,6 +145,13 @@ interface PurgeStore {
   version: 1;
   entries: Record<string, PurgeQueueEntry>;
   generations: Record<string, number>;
+  /**
+   * Internal carry-through (never part of the in-memory decision surface):
+   * raw records that failed validation are preserved VERBATIM across writes,
+   * so one malformed entry can neither be silently dropped nor amplified by
+   * a sibling's healthy write.
+   */
+  preserved?: Record<string, unknown>;
 }
 
 export const PURGE_QUEUE_FILENAME = "acp-purge-queue.json";
@@ -236,40 +252,91 @@ function parseEntry(key: string, value: unknown): PurgeQueueEntry | undefined {
               ? { reason: disposition!["reason"] as string }
               : {}),
             operationId: disposition!["operationId"] as string,
+            ...(typeof disposition!["generation"] === "number"
+              ? { generation: disposition!["generation"] as number }
+              : {}),
             at: disposition!["at"] as number,
           },
         }
+      : {}),
+    ...(typeof rec["operationId"] === "string" && rec["operationId"]
+      ? { operationId: rec["operationId"] as string }
       : {}),
     ...(rec["awaitingReconcile"] === true ? { awaitingReconcile: true } : {}),
   };
 }
 
 /**
- * Read + validate the shared store. Corruption reads as EMPTY (the next
- * locked mutation rewrites a valid file) — never as a throw into the caller.
+ * Own-property-safe generation read: a raw sid is the JSON key here, and a
+ * plain object's inherited names ("constructor", "toString", …) would
+ * otherwise answer a lookup for an ALLOWED session id with a function —
+ * silently corrupting generation comparisons and serialization.
+ */
+function generationOf(generations: Record<string, number>, sid: string): number {
+  if (!Object.prototype.hasOwnProperty.call(generations, sid)) return 0;
+  const gen = generations[sid];
+  return typeof gen === "number" && Number.isFinite(gen) ? gen : 0;
+}
+
+/** Locked-context generation read (the bridge's execute critical section). */
+export function purgeGenerationOf(store: PurgeStore, sid: string): number {
+  return generationOf(store.generations, sid);
+}
+
+/**
+ * Read + validate the shared store. Two failure classes are deliberately
+ * different (fail closed, item 3):
+ *
+ *  - the file is ABSENT → a genuinely empty store (first run);
+ *  - the file exists but cannot be parsed/validated → THROW. A mutation
+ *    that cannot trust the existing state must NOT proceed — a healthy
+ *    write over a misread would silently destroy pending intents, claims
+ *    and revival generations. Observers use readStoreLenient below.
+ *
+ * Individual entries that fail validation are PRESERVED verbatim
+ * (`store.preserved`) — excluded from every decision surface but re-persisted
+ * by the next write, so one malformed record is neither silently dropped nor
+ * amplified.
  */
 function readStoreRaw(): PurgeStore {
+  const p = storePath();
+  if (!existsSync(p)) return emptyStore();
+  let parsed: unknown;
   try {
-    const p = storePath();
-    if (!existsSync(p)) return emptyStore();
-    const parsed: unknown = JSON.parse(readFileSync(p, "utf8"));
-    const rec = asRecord(parsed);
-    if (!rec) return emptyStore();
-    const entriesRec = asRecord(rec["entries"]) ?? {};
-    const generationsRec = asRecord(rec["generations"]) ?? {};
-    const store = emptyStore();
-    for (const [key, value] of Object.entries(entriesRec)) {
-      const entry = parseEntry(key, value);
-      if (entry) store.entries[key] = entry;
-    }
-    for (const [sid, gen] of Object.entries(generationsRec)) {
-      if (typeof gen === "number" && Number.isFinite(gen) && sid) store.generations[sid] = gen;
-    }
-    return store;
+    parsed = JSON.parse(readFileSync(p, "utf8"));
   } catch (e) {
-    warn(
-      `purge-queue: store read failed (${e instanceof Error ? e.message : String(e)}) — treating as empty`,
+    throw new Error(
+      `purge-queue store unreadable (failing closed): ${e instanceof Error ? e.message : String(e)}`,
     );
+  }
+  const rec = asRecord(parsed);
+  if (!rec) {
+    throw new Error("purge-queue store unreadable (failing closed): not a JSON object");
+  }
+  const entriesRec = asRecord(rec["entries"]) ?? {};
+  const generationsRec = asRecord(rec["generations"]) ?? {};
+  const store = emptyStore();
+  for (const [key, value] of Object.entries(entriesRec)) {
+    const entry = parseEntry(key, value);
+    if (entry) store.entries[key] = entry;
+    else if (asRecord(value) || typeof value === "object") {
+      store.preserved = store.preserved ?? {};
+      store.preserved[key] = value;
+      warn(`purge-queue: entry ${key.slice(-24)} failed validation — preserved verbatim`);
+    }
+  }
+  for (const [sid, gen] of Object.entries(generationsRec)) {
+    if (typeof gen === "number" && Number.isFinite(gen) && sid) store.generations[sid] = gen;
+  }
+  return store;
+}
+
+/** Observation-only read: corruption degrades to an EMPTY view with a warn. */
+function readStoreLenient(): PurgeStore {
+  try {
+    return readStoreRaw();
+  } catch (e) {
+    warn(e instanceof Error ? e.message : String(e));
     return emptyStore();
   }
 }
@@ -278,13 +345,19 @@ function readStoreRaw(): PurgeStore {
  * Persist the whole store (temp + rename). The caller MERGES into a freshly
  * read table, so unknown sibling keys survive; a failed write returns false
  * and every caller treats its mutation as NOT HAPPENED (fail closed).
+ * Validation-failed raw records (`store.preserved`) ride along verbatim.
  */
 function writeStoreRaw(store: PurgeStore): boolean {
   try {
     const p = storePath();
     mkdirSync(path.dirname(p), { recursive: true });
     const tmp = `${p}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmp, JSON.stringify(store, null, 2));
+    const payload = {
+      version: store.version,
+      entries: { ...store.entries, ...(store.preserved ?? {}) },
+      generations: store.generations,
+    };
+    writeFileSync(tmp, JSON.stringify(payload, null, 2));
     renameSync(tmp, p);
     return true;
   } catch (e) {
@@ -392,7 +465,7 @@ export async function recordPurgeIntents(
     for (const input of inputs) {
       const key = purgeEntryKey(input.workspacePath, input.sid);
       const existing = store.entries[key];
-      const generation = store.generations[input.sid] ?? 0;
+      const generation = generationOf(store.generations, input.sid);
       if (existing) {
         const merged: PurgeQueueEntry = {
           ...existing,
@@ -401,6 +474,10 @@ export async function recordPurgeIntents(
           armed: input.armed,
           tombstoneApplied: false,
           updatedAt: now,
+          // The durable operation identity is the INTENT's, not the claim's:
+          // it survives claim consumption so upstream's execute dedup keeps
+          // covering every re-dispatch of this same intent.
+          operationId: existing.operationId ?? existing.claim?.operationId ?? randomUUID(),
         };
         if (existing.claim) result.mergedInFlight.push(key);
         else result.recorded.push(key);
@@ -417,6 +494,7 @@ export async function recordPurgeIntents(
         attempts: 0,
         nextEligibleAt: now,
         armed: input.armed,
+        operationId: randomUUID(),
       };
       result.recorded.push(key);
     }
@@ -447,7 +525,7 @@ export async function markPurgeTombstonesApplied(keys: string[]): Promise<boolea
 
 /** Current deletion generation of a session (0 when never revived). */
 export async function readDeletionGeneration(sid: string): Promise<number> {
-  return (await runInPurgeQueueLock(({ read }) => read().generations[sid] ?? 0)) ?? 0;
+  return (await runInPurgeQueueLock(({ read }) => generationOf(read().generations, sid))) ?? 0;
 }
 
 /**
@@ -457,18 +535,34 @@ export async function readDeletionGeneration(sid: string): Promise<number> {
  * returns false: flipped-without-bumped would let a stale intent purge a
  * reopened conversation, while bumped-without-flipped merely rejects a
  * valid intent (fail-safe).
+ *
+ * The revival path should prefer bumpDeletionGenerationsForRevival below:
+ * bump and flip must be ONE critical section (a fresh intent recording
+ * between the two would capture the post-bump generation and later purge
+ * the reopened session).
  */
 export async function bumpDeletionGenerations(sids: string[]): Promise<boolean> {
   const ids = [...new Set(sids)].filter((s) => typeof s === "string" && s);
   if (ids.length === 0) return true;
   const bumped = await runInPurgeQueueLock(({ read, write }) => {
     const store = read();
-    for (const sid of ids) {
-      store.generations[sid] = (store.generations[sid] ?? 0) + 1;
-    }
+    bumpGenerationsInStore(store, ids);
     return write(store);
   });
   return bumped ?? false;
+}
+
+/**
+ * Bump generations on a LOCKED store snapshot — the in-lock primitive for
+ * `runInPurgeQueueLock` callers whose critical section spans the bump AND
+ * the flip (reviveTombstonesOnActivity). Mutates `store.generations` in
+ * place; the caller persists via the lock ctx's `write`. NOT for unlocked
+ * use — every other mutation goes through the locked helpers.
+ */
+export function bumpGenerationsInStore(store: PurgeStore, sids: string[]): void {
+  for (const sid of sids) {
+    store.generations[sid] = generationOf(store.generations, sid) + 1;
+  }
 }
 
 // ---------- claims with fencing (item 9) ----------
@@ -489,21 +583,31 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
+ * Is the claim's DISPATCHER provably gone? (dead pid past a grace, or a
+ * live-looking pid past the staleness cap; the execute RPC's own timeout
+ * bounds the real hold). Only an abandoned claim may be force-reclaimed —
+ * a LIVE dispatcher settles its own claim through consumePurgeDisposition.
+ */
+function claimAbandoned(entry: PurgeQueueEntry, now: number): boolean {
+  const claim = entry.claim;
+  if (!claim) return true;
+  const age = now - claim.at;
+  if (age > PURGE_CLAIM_STALE_MS) return true;
+  return age > PURGE_CLAIM_DEAD_MS && !isProcessAlive(claim.pid);
+}
+
+/**
  * Is an existing claim settled enough to reclaim? Only once the previous
  * execute is KNOWN to have settled — a disposition was recorded — or the
- * holder is provably gone (dead pid past a grace, or a live-looking pid past
- * the staleness cap; the execute RPC's own timeout bounds the real hold).
- * A reclaim re-dispatch reuses the SAME durable operationId, so upstream's
- * execution dedup remains the last-resort double-execution guard.
+ * holder is provably gone. A reclaim re-dispatch reuses the SAME durable
+ * operationId, so upstream's execution dedup remains the last-resort
+ * double-execution guard.
  */
 function claimReclaimable(entry: PurgeQueueEntry, now: number): boolean {
   const claim = entry.claim;
   if (!claim) return true;
   if (entry.disposition && entry.disposition.operationId === claim.operationId) return true;
-  const age = now - claim.at;
-  if (age > PURGE_CLAIM_STALE_MS) return true;
-  if (age > PURGE_CLAIM_DEAD_MS && !isProcessAlive(claim.pid)) return true;
-  return false;
+  return claimAbandoned(entry, now);
 }
 
 export interface PurgeClaim {
@@ -514,21 +618,105 @@ export interface PurgeClaim {
 }
 
 /**
+ * The ONE disposition post-processing step, shared by the dispatcher's
+ * consume, the abandoned-claim sweep and the claim-time settle: completed /
+ * terminal retire the entry; unconfirmed arms the reconcile-first wait;
+ * blocked / unavailable / incomplete back off by the entry's OWN attempt
+ * count (a blocked SID never consumes its siblings' budget, item 4).
+ *
+ * Uncertainty is cleared ONLY by positive evidence (completed) or a terminal
+ * decision — blocked/unavailable from an inconclusive round never un-arm a
+ * reconcile-first wait. The durable operationId is preserved across the
+ * claim release (upstream's dedup must keep covering this intent). A
+ * TERMINAL verdict bound to an OLDER generation never deletes the entry:
+ * a re-request may have re-authorized it at the current generation after
+ * that outcome was recorded (item 8's binding beats the stale verdict).
+ */
+function settleEntry(
+  store: PurgeStore,
+  key: string,
+  entry: PurgeQueueEntry,
+  disposition: PurgeDispositionRecord,
+  settledBy?: string,
+): boolean {
+  const staleVerdict =
+    disposition.outcome === "terminal" &&
+    disposition.generation !== undefined &&
+    disposition.generation !== entry.generation;
+  const removed =
+    disposition.outcome === "completed" || (disposition.outcome === "terminal" && !staleVerdict);
+  warn(
+    `purge-queue: ${entry.sid.slice(0, 8)} → ${disposition.outcome}` +
+      (disposition.reason ? ` (${disposition.reason})` : "") +
+      (settledBy ? ` (${settledBy})` : "") +
+      (removed
+        ? " — entry retired"
+        : staleVerdict
+          ? " — stale verdict on a newer intent"
+          : " — retry scheduled"),
+  );
+  if (removed) {
+    delete store.entries[key];
+    return true;
+  }
+  const next: PurgeQueueEntry = {
+    ...entry,
+    nextEligibleAt:
+      disposition.outcome === "unconfirmed"
+        ? Date.now() + PURGE_RECONCILE_DELAY_MS
+        : staleVerdict
+          ? Date.now() // the newer intent is dispatchable at once
+          : Date.now() + purgeBackoffMs(entry.attempts),
+    lastError: disposition.reason ?? disposition.outcome,
+    operationId: entry.operationId ?? disposition.operationId,
+    updatedAt: Date.now(),
+  };
+  // Uncertainty survives every inconclusive outcome (blocked / unavailable /
+  // incomplete / a stale verdict): only positive evidence or a terminal
+  // decision clears it — and both retire the entry above. `unconfirmed`
+  // re-arms it.
+  if (disposition.outcome === "unconfirmed") next.awaitingReconcile = true;
+  delete next.claim;
+  delete next.disposition;
+  store.entries[key] = next;
+  return false;
+}
+
+/**
  * Claim one entry for dispatch — the SAME claim mechanism guards immediate
  * (request-relay) and queued (drain) executions (item 9). Fail closed: the
  * claim exists only when its store write persisted. Burns one attempt
  * (dispatch or reconcile round alike); the attempts cap retires the entry
- * BEFORE claiming.
+ * only when no attempt is in flight (a live sixth claim is never deleted
+ * under a competitor's feet).
+ *
+ * A claim that already carries a recorded disposition is CONSUMED, not
+ * re-dispatched: the known outcome retires / backs off the entry and the
+ * claim returns undefined — the next trigger re-selects from the settled
+ * state instead of discarding evidence with a blind retry.
+ *
+ * Force-reclaiming an ABANDONED claim with NO recorded disposition arms
+ * reconcile-first: the dead dispatcher may have already executed, and only a
+ * read-only reconciliation (never a blind retry) may follow it.
  *
  * Returns undefined when: the entry is missing, an existing claim is not yet
- * reclaimable (in flight elsewhere), the attempts cap is reached, or the
- * store write failed.
+ * reclaimable (in flight elsewhere), a known outcome was consumed, the
+ * attempts cap retired the entry, or the store write failed.
  */
 export async function claimPurgeEntry(key: string): Promise<PurgeClaim | undefined> {
   return runInPurgeQueueLock(({ read, write }) => {
     const store = read();
     const entry = store.entries[key];
     if (!entry) return undefined;
+    const now = Date.now();
+    if (!claimReclaimable(entry, now)) return undefined;
+    // A known outcome is CONSUMED, never discarded: the claim yields so the
+    // settle's post-processing (retire / reconcile wait / backoff) lands.
+    if (entry.disposition && entry.disposition.operationId === entry.claim?.operationId) {
+      settleEntry(store, key, entry, entry.disposition, "settled before re-dispatch");
+      write(store);
+      return undefined;
+    }
     if (entry.attempts >= MAX_PURGE_ATTEMPTS) {
       delete store.entries[key];
       warn(
@@ -538,22 +726,31 @@ export async function claimPurgeEntry(key: string): Promise<PurgeClaim | undefin
       write(store);
       return undefined;
     }
-    const now = Date.now();
-    if (!claimReclaimable(entry, now)) return undefined;
+    const abandonedUnsettled = entry.claim !== undefined && claimAbandoned(entry, now);
+    const operationId = entry.claim?.operationId ?? entry.operationId ?? randomUUID();
     const claim: PurgeClaim = {
       token: randomUUID(),
       // Durable operation identity: RECLAIMED claims keep the previous
       // operationId so the upstream v4 execute dedups a possible earlier
       // execution of the same intent (item 9).
-      operationId: entry.claim?.operationId ?? randomUUID(),
+      operationId,
       generation: entry.generation,
     };
     const next: PurgeQueueEntry = {
       ...entry,
       attempts: entry.attempts + 1,
       claim: { token: claim.token, operationId: claim.operationId, pid: process.pid, at: now },
+      operationId,
       updatedAt: now,
     };
+    if (abandonedUnsettled) {
+      // The previous dispatcher died without a verdict: its execute may have
+      // run. Reconcile first (items 9 + 10) — never a blind re-execution.
+      next.awaitingReconcile = true;
+      warn(
+        `purge-queue: ${entry.sid.slice(0, 8)} claim abandoned (no verdict) — re-dispatch reconciles first`,
+      );
+    }
     delete next.disposition;
     store.entries[key] = next;
     return write(store) ? claim : undefined;
@@ -574,6 +771,7 @@ export async function recordPurgeDisposition(
   outcome: PurgeDisposition,
   reason?: string,
   operationId?: string,
+  generation?: number,
 ): Promise<boolean> {
   const recorded = await runInPurgeQueueLock(({ read, write }) => {
     const store = read();
@@ -584,6 +782,7 @@ export async function recordPurgeDisposition(
       outcome,
       ...(reason !== undefined ? { reason } : {}),
       operationId: operationId ?? entry.claim.operationId,
+      ...(generation !== undefined ? { generation } : {}),
       at: Date.now(),
     };
     entry.updatedAt = Date.now();
@@ -614,6 +813,7 @@ export async function consumePurgeDisposition(
   token: string,
   outcome: PurgeDisposition,
   reason?: string,
+  generation?: number,
 ): Promise<ConsumedPurgeDisposition | undefined> {
   return runInPurgeQueueLock(({ read, write }) => {
     const store = read();
@@ -624,34 +824,16 @@ export async function consumePurgeDisposition(
         outcome,
         ...(reason !== undefined ? { reason } : {}),
         operationId: entry.claim.operationId,
+        ...(generation !== undefined ? { generation } : {}),
         at: Date.now(),
       };
     }
+    // First-wins per claim: a disposition the executing bridge already
+    // recorded inside its critical section is the ground truth — this
+    // call only CONSUMES it (the post-processing is shared with the
+    // abandoned-claim sweep so both paths can never drift).
     const disposition = entry.disposition;
-    const removed = disposition.outcome === "completed" || disposition.outcome === "terminal";
-    warn(
-      `purge-queue: ${entry.sid.slice(0, 8)} → ${disposition.outcome}` +
-        (disposition.reason ? ` (${disposition.reason})` : "") +
-        (removed ? " — entry retired" : " — retry scheduled"),
-    );
-    if (removed) {
-      delete store.entries[key];
-    } else {
-      const next: PurgeQueueEntry = {
-        ...entry,
-        nextEligibleAt:
-          disposition.outcome === "unconfirmed"
-            ? Date.now() + PURGE_RECONCILE_DELAY_MS
-            : Date.now() + purgeBackoffMs(entry.attempts),
-        lastError: disposition.reason ?? disposition.outcome,
-        updatedAt: Date.now(),
-      };
-      if (disposition.outcome === "unconfirmed") next.awaitingReconcile = true;
-      else delete next.awaitingReconcile;
-      delete next.claim;
-      delete next.disposition;
-      store.entries[key] = next;
-    }
+    const removed = settleEntry(store, key, entry, disposition);
     return write(store)
       ? {
           outcome: disposition.outcome,
@@ -663,45 +845,23 @@ export async function consumePurgeDisposition(
 }
 
 /**
- * Consume every entry whose claim already carries a recorded disposition —
- * the settle evidence a DEAD dispatcher left behind (hub restart mid-relay;
- * the executing bridge records inside its critical section, so the outcome
- * is known even when the hub that dispatched it never got the answer).
+ * Consume the settle evidence left behind by ABANDONED dispatchers (hub
+ * restart mid-relay; the executing bridge records inside its critical
+ * section, so the outcome is known even when the hub that dispatched it
+ * never got the answer). A LIVE dispatcher's settled claim is left for its
+ * own consume — sweeping it would race the request's reply path and misreport
+ * a completed purge as still queued.
  */
 export async function consumeSettledPurgeEntries(): Promise<number> {
   const consumed = await runInPurgeQueueLock(({ read, write }) => {
     const store = read();
+    const now = Date.now();
     const settled = Object.entries(store.entries).filter(
-      ([, entry]) => entry.claim && entry.disposition,
+      ([, entry]) => entry.claim && entry.disposition && claimAbandoned(entry, now),
     );
     for (const [key] of settled) {
       const entry = store.entries[key]!;
-      const disposition = entry.disposition!;
-      const removed = disposition.outcome === "completed" || disposition.outcome === "terminal";
-      warn(
-        `purge-queue: ${entry.sid.slice(0, 8)} → ${disposition.outcome}` +
-          (disposition.reason ? ` (${disposition.reason})` : "") +
-          " (settled by a previous dispatcher)" +
-          (removed ? " — entry retired" : " — retry scheduled"),
-      );
-      if (removed) {
-        delete store.entries[key];
-      } else {
-        const next: PurgeQueueEntry = {
-          ...entry,
-          nextEligibleAt:
-            disposition.outcome === "unconfirmed"
-              ? Date.now() + PURGE_RECONCILE_DELAY_MS
-              : Date.now() + purgeBackoffMs(entry.attempts),
-          lastError: disposition.reason ?? disposition.outcome,
-          updatedAt: Date.now(),
-        };
-        if (disposition.outcome === "unconfirmed") next.awaitingReconcile = true;
-        else delete next.awaitingReconcile;
-        delete next.claim;
-        delete next.disposition;
-        store.entries[key] = next;
-      }
+      settleEntry(store, key, entry, entry.disposition!, "settled by a previous dispatcher");
     }
     if (settled.length === 0) return 0;
     return write(store) ? settled.length : 0;
@@ -712,16 +872,26 @@ export async function consumeSettledPurgeEntries(): Promise<number> {
 /**
  * Clear the reconcile-first wait after a reconciliation proved the data is
  * still present (the earlier execute did NOT complete): the retry is
- * INFORMED, not blind (items 5 + 10). Fenced by the claim token; the entry
- * becomes immediately dispatchable.
+ * INFORMED, not blind (items 5 + 10). Fenced by the claim token; the wait
+ * AND the claim release together — the dispatcher's next round re-claims the
+ * entry at once (a claim left held would strand the informed execute behind
+ * a selector that cannot see it and a claim call that cannot take it). The
+ * durable operationId survives so upstream's dedup still covers the first
+ * (unconfirmed) execution.
  */
 export async function clearPurgeReconcileWait(key: string, token: string): Promise<boolean> {
   const cleared = await runInPurgeQueueLock(({ read, write }) => {
     const store = read();
     const entry = store.entries[key];
     if (!entry || entry.claim?.token !== token) return false;
-    const next: PurgeQueueEntry = { ...entry, nextEligibleAt: Date.now(), updatedAt: Date.now() };
+    const next: PurgeQueueEntry = {
+      ...entry,
+      nextEligibleAt: Date.now(),
+      operationId: entry.operationId ?? entry.claim.operationId,
+      updatedAt: Date.now(),
+    };
     delete next.awaitingReconcile;
+    delete next.claim;
     store.entries[key] = next;
     return write(store);
   });
@@ -788,18 +958,28 @@ export async function expirePurgeEntries(): Promise<number> {
 
 /** Snapshot of every entry (unlocked read — observation only, never decides). */
 export function readPurgeEntries(): PurgeQueueEntry[] {
-  return Object.values(readStoreRaw().entries);
+  return Object.values(readStoreLenient().entries);
 }
 
 /** One entry by key (unlocked read — observation only). */
 export function readPurgeEntry(key: string): PurgeQueueEntry | undefined {
-  return readStoreRaw().entries[key];
+  return readStoreLenient().entries[key];
 }
 
-/** Entries still pending (unclaimed, tombstone applied) — the drain's input. */
+/**
+ * Entries still pending — the drain's input: tombstone applied, backoff
+ * elapsed, and either unclaimed or held by an ABANDONED claim (a dispatcher
+ * that died without a verdict must stay visible to the drain, which
+ * force-reclaims it under the lock — reconcile-first — instead of the entry
+ * stranding behind a dead owner forever).
+ */
 export function pendingPurgeEntries(): PurgeQueueEntry[] {
+  const now = Date.now();
   return readPurgeEntries().filter(
-    (e) => !e.claim && e.tombstoneApplied === true && Date.now() >= e.nextEligibleAt,
+    (e) =>
+      e.tombstoneApplied === true &&
+      now >= e.nextEligibleAt &&
+      (!e.claim || claimAbandoned(e, now)),
   );
 }
 

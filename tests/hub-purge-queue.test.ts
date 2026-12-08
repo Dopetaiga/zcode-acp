@@ -22,11 +22,18 @@ vi.mock("../src/quota/ollama-cloud/index.js", () => ({ queryOcUsage: vi.fn() }))
 
 // tasks-index surface the hub's delete routes consult. The workspaces list
 // gates /api/projects; the delete routes use softDeleteWorkspaceTasks and
-// workspaceTaskIds.
+// workspaceTaskIds; the purge flow adds the hub-side attribution gate
+// (taskWorkspacePath, item 7) and the drain's write-ahead recovery
+// (softDeleteTask, per-id).
 const tasksIndexMock = vi.hoisted(() => ({
   workspaces: [] as Array<{ workspacePath: string; sessions: number; lastActive: number }>,
   workspaceDeletes: [] as Array<{ workspacePath: string; dbPath?: string }>,
   taskIdsByWorkspace: new Map<string, string[]>(),
+  // task_id → workspace binding for the attribution gate; an id ABSENT from
+  // the map attributes to the test workspace (every test here runs against
+  // WS). A test overrides entries to simulate a foreign/unbound row.
+  taskWorkspaceByTaskId: new Map<string, string | null>(),
+  softDeletes: [] as Array<{ taskId: string; workspacePath: string }>,
 }));
 vi.mock("../src/tasks-index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/tasks-index.js")>();
@@ -41,6 +48,14 @@ vi.mock("../src/tasks-index.js", async (importOriginal) => {
     },
     workspaceTaskIds: async (workspacePath: string) =>
       tasksIndexMock.taskIdsByWorkspace.get(workspacePath) ?? [],
+    taskWorkspacePath: async (taskId: string) =>
+      tasksIndexMock.taskWorkspaceByTaskId.has(taskId)
+        ? (tasksIndexMock.taskWorkspaceByTaskId.get(taskId) ?? null)
+        : "/throwaway/hub-purge-ws",
+    softDeleteTask: async (opts: { taskId: string; workspacePath: string }) => {
+      tasksIndexMock.softDeletes.push(opts);
+      return true;
+    },
   };
 });
 
@@ -70,6 +85,8 @@ beforeEach(() => {
   tasksIndexMock.workspaces = [{ workspacePath: WS, sessions: 3, lastActive: 1 }];
   tasksIndexMock.workspaceDeletes = [];
   tasksIndexMock.taskIdsByWorkspace = new Map();
+  tasksIndexMock.taskWorkspaceByTaskId = new Map();
+  tasksIndexMock.softDeletes = [];
   vi.stubEnv("ZCODE_ACP_DELETE_PURGE", "1");
 });
 
@@ -296,6 +313,38 @@ describe("hub durable purge queue — request path", () => {
       expect(readPurgeEntry(purgeEntryKey(WS, sid))).toMatchObject({ tombstoneApplied: true });
     }
   });
+
+  it("hub-side attribution gate: an id bound elsewhere (or unbound) is reported, never queued", async () => {
+    const hub = await startNoSpawnHub();
+    // A row the index binds to ANOTHER workspace, and one with no binding.
+    tasksIndexMock.taskWorkspaceByTaskId.set("sess_foreign", "/throwaway/other-ws");
+    tasksIndexMock.taskWorkspaceByTaskId.set("sess_unbound", null);
+
+    const res = await postDelete(hub, {
+      workspacePath: WS,
+      purge: true,
+      ids: ["sess_foreign", "sess_unbound", "sess_ok"],
+    });
+    expect(res.status).toBe(200);
+    const out = (await res.json()) as {
+      queuedIds: string[];
+      skipped: Array<{ id: string; reason: string }>;
+    };
+    // Only the in-workspace id was recorded and queued.
+    expect(out.queuedIds).toEqual(["sess_ok"]);
+    expect(out.skipped).toEqual([
+      { id: "sess_foreign", reason: "workspace attribution mismatch" },
+      { id: "sess_unbound", reason: "workspace attribution unavailable" },
+    ]);
+    // No intent was recorded for the refused ids — the hub must not even
+    // RECORD a cross-workspace purge (fail-closed attribution, item 7).
+    expect(readPurgeEntry(purgeEntryKey(WS, "sess_foreign"))).toBeUndefined();
+    expect(readPurgeEntry(purgeEntryKey(WS, "sess_unbound"))).toBeUndefined();
+    expect(readPurgeEntry(purgeEntryKey(WS, "sess_ok"))).toMatchObject({
+      tombstoneApplied: true,
+      armed: true,
+    });
+  });
 });
 
 describe("hub durable purge queue — drain dispatch", () => {
@@ -327,8 +376,9 @@ describe("hub durable purge queue — drain dispatch", () => {
     expect(dispatch!.body).toMatchObject({ workspacePath: WS, generation: 0 });
     expect(typeof dispatch!.body["operationId"]).toBe("string");
     expect(typeof dispatch!.body["claimToken"]).toBe("string");
-    // Write-ahead recovery ran hub-side before the dispatch.
-    expect(tasksIndexMock.workspaceDeletes.some((d) => d.workspacePath === WS)).toBe(true);
+    // Write-ahead recovery ran hub-side before the dispatch — per-id (the
+    // intent's OWN row), not a workspace-wide sweep.
+    expect(tasksIndexMock.softDeletes.some((d) => d.taskId === "sess_recover")).toBe(true);
     // The bridge answered completed → the entry is consumed and removed.
     await vi.waitFor(
       () => {

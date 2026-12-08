@@ -91,7 +91,9 @@ import { queryGoUsage } from "../quota/opencode-go/index.js";
 import {
   isTaskDeleted,
   listKnownWorkspaces,
+  softDeleteTask,
   softDeleteWorkspaceTasks,
+  taskWorkspacePath,
   workspaceTaskIds,
 } from "../tasks-index.js";
 import {
@@ -103,14 +105,17 @@ import {
   markPurgeTombstonesApplied,
   pendingPurgeEntries,
   purgeEntryKey,
-  readPurgeEntries,
+  purgeGenerationOf,
+  readPurgeEntry,
   recordPurgeIntents,
+  runInPurgeQueueLock,
   withPurgeEntry,
   type PurgeDisposition,
   type PurgeQueueEntry,
   PURGE_CAPABILITY_BACKOFF_NOTE,
   PURGE_CAPABILITY_RETRY_MS,
   PURGE_DRAIN_KICK_MS,
+  PURGE_ENTRY_TTL_MS,
 } from "./purge-queue.js";
 import { buildWorkflowOverview } from "./workflow-overview.js";
 import { collectSystemStats } from "./system-stats.js";
@@ -1206,85 +1211,6 @@ function isPreDispatchConnectError(e: unknown): boolean {
   return code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH";
 }
 
-/**
- * Relay one `{"purge": true}` session delete to a serve bridge's loopback
- * route (the same handler POST /api/instances/{id}/sessions/{sid}/delete
- * proxies to) — the LEGACY #376 face, used on bridges that do not advertise
- * the queued-purge capability. The answer is the legacy `{purged, reason}`
- * collapse (or a text 409); the caller maps it to machine-readable
- * dispositions. Never rejects.
- */
-function relaySessionPurge(
-  port: number,
-  sid: string,
-): Promise<PurgeRelayOutcome<{ purged?: boolean; reason?: string }>> {
-  const body = Buffer.from(JSON.stringify({ purge: true }));
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (out: PurgeRelayOutcome<{ purged?: boolean; reason?: string }>): void => {
-      if (settled) return;
-      settled = true;
-      resolve(out);
-    };
-    const req = httpRequest(
-      {
-        host: "127.0.0.1",
-        port,
-        path: `/sessions/${sid}/delete`,
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "content-length": String(body.length),
-        },
-      },
-      (up) => {
-        const chunks: Buffer[] = [];
-        up.on("data", (chunk: Buffer) => chunks.push(chunk));
-        up.on("error", (e: Error) =>
-          finish({ kind: "lost", error: `response stream failed: ${e.message}` }),
-        );
-        up.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          let parsed: { purged?: unknown; reason?: unknown } | null = null;
-          try {
-            parsed = JSON.parse(text) as { purged?: unknown; reason?: unknown };
-          } catch {
-            parsed = null;
-          }
-          if (parsed && typeof parsed.purged === "boolean") {
-            finish({
-              kind: "answered",
-              status: up.statusCode ?? 200,
-              answer: {
-                purged: parsed.purged,
-                ...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
-              },
-            });
-            return;
-          }
-          // 409s carry a text/plain reason; anything unparseable is "no
-          // decision" — answered with a status the caller maps honestly.
-          finish({
-            kind: "answered",
-            status: up.statusCode ?? 0,
-            answer: { reason: text.slice(0, 200) },
-          });
-        });
-      },
-    );
-    // Timeout = the request may be mid-execute: `lost`, not `unavailable`.
-    req.setTimeout(SESSION_PURGE_TIMEOUT_MS, () => {
-      req.destroy();
-      finish({ kind: "lost", error: "relay timeout" });
-    });
-    req.on("error", (e: NodeJS.ErrnoException) => {
-      if (isPreDispatchConnectError(e)) finish({ kind: "unreachable", error: e.message });
-      else finish({ kind: "lost", error: e.message });
-    });
-    req.end(body);
-  });
-}
-
 /** The queued-purge answer's machine surface (the bridge's dispositions). */
 interface QueuedPurgeAnswer {
   disposition?: string;
@@ -1803,8 +1729,32 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     timer: null,
   };
 
+  // Hub-wide relay bound (item 6): ONE limiter caps concurrent purge relays
+  // across the request path AND every drain pool — per-pool caps would
+  // multiply by the number of concurrent delete requests. A dispatch holds a
+  // slot per relay call and releases it between rounds.
+  const PURGE_RELAY_LIMIT = 4;
+  let purgeRelaysInFlight = 0;
+  const purgeRelayWaiters: Array<() => void> = [];
+  const withPurgeRelaySlot = async <T>(fn: () => Promise<T>): Promise<T> => {
+    while (purgeRelaysInFlight >= PURGE_RELAY_LIMIT) {
+      await new Promise<void>((resolve) => purgeRelayWaiters.push(resolve));
+    }
+    purgeRelaysInFlight++;
+    try {
+      return await fn();
+    } finally {
+      purgeRelaysInFlight--;
+      purgeRelayWaiters.shift()?.();
+    }
+  };
+
+  // Once close() starts, the drain admits no further work and a RUNNING pass
+  // stops scheduling successors — the shared store belongs to the next hub.
+  let purgeDrainClosing = false;
+
   const schedulePurgeDrain = (delayMs = PURGE_DRAIN_KICK_MS): void => {
-    if (purgeDrainState.timer) return; // coalesced: one scheduled pass suffices
+    if (purgeDrainClosing || purgeDrainState.timer) return; // coalesced: one pass suffices
     const t = setTimeout(() => {
       purgeDrainState.timer = null;
       void runPurgeDrain().catch((e: unknown) =>
@@ -1827,106 +1777,92 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     workspacePath: string,
     sid: string,
   ): Promise<
-    | { kind: "settled"; disposition: PurgeDisposition; reason?: string }
+    | { kind: "settled"; disposition: PurgeDisposition; reason?: string; bridgeLost?: boolean }
     | { kind: "not-claimed" }
     | { kind: "superseded" }
   > => {
     const key = purgeEntryKey(workspacePath, sid);
+    // Capability gate (item 2, hard): a queue-backed intent ONLY ever rides
+    // the queued-purge route — the legacy /delete face carries no
+    // claim/generation binding (an explicit id from another workspace could
+    // be purged through a bridge that resolves the workspace by sid alone,
+    // and no bridge-side fence would catch it). Every dispatch site selects
+    // a capable bridge (the drain pre-filters; the request path gates its
+    // pick), so a legacy instance here is a caller bug — refuse, don't
+    // downgrade.
+    if (instance.queuedPurge !== true) return { kind: "not-claimed" };
     for (let round = 0; round < 2; round++) {
       const claim = await claimPurgeEntry(key);
       if (!claim) return { kind: "not-claimed" };
       let outcome: PurgeDisposition;
       let reason: string | undefined;
-      if (instance.queuedPurge === true) {
-        const relayed = await relayQueuedPurge(instance.port, sid, {
+      let bridgeLost = false;
+      const relayed = await withPurgeRelaySlot(() =>
+        relayQueuedPurge(instance.port, sid, {
           workspacePath,
           generation: claim.generation,
           operationId: claim.operationId,
           claimToken: claim.token,
-        });
-        if (relayed.kind === "unreachable") {
-          outcome = "unavailable";
-          reason = `bridge unreachable: ${relayed.error}`;
-        } else if (relayed.kind === "lost") {
-          // The request may have been admitted — unconfirmed, reconcile first.
+        }),
+      );
+      if (relayed.kind === "unreachable") {
+        outcome = "unavailable";
+        reason = `bridge unreachable: ${relayed.error}`;
+        bridgeLost = true;
+      } else if (relayed.kind === "lost") {
+        // The request may have been admitted — unconfirmed, reconcile first.
+        outcome = "unconfirmed";
+        reason = `relay lost: ${relayed.error}`;
+      } else if (relayed.status === 403) {
+        // Arming re-check refused (item 12): TERMINAL for the intent, never
+        // a retry — the executing bridge is authoritative on arming NOW.
+        outcome = "terminal";
+        reason = relayed.answer.reason ?? "purge not armed on the executing bridge";
+      } else if (relayed.status === 409) {
+        // Claim superseded at the bridge — a newer dispatcher owns the
+        // entry; our disposition write would be fenced off anyway.
+        return { kind: "superseded" };
+      } else if (relayed.status === 404) {
+        // The capability flag lied (or a mixed-version pair slipped past) —
+        // retryable, the flag is re-read on every registration.
+        outcome = "unavailable";
+        reason = "queued-purge route not found (capability flag mismatch)";
+      } else if (relayed.answer.executeReady === true) {
+        // Reconcile proved the data is still present: clear the wait and
+        // dispatch an INFORMED execute now (read-only rounds never execute).
+        await clearPurgeReconcileWait(key, claim.token);
+        log(`hub: purge queue reconciled ${sid.slice(0, 8)} — data still present, re-dispatching`);
+        continue;
+      } else if (
+        typeof relayed.answer.disposition === "string" &&
+        QUEUED_DISPOSITIONS.has(relayed.answer.disposition)
+      ) {
+        if (relayed.answer.operationId && relayed.answer.operationId !== claim.operationId) {
           outcome = "unconfirmed";
-          reason = `relay lost: ${relayed.error}`;
-        } else if (relayed.status === 403) {
-          // Arming re-check refused (item 12): TERMINAL for the intent, never
-          // a retry — the executing bridge is authoritative on arming NOW.
-          outcome = "terminal";
-          reason = relayed.answer.reason ?? "purge not armed on the executing bridge";
-        } else if (relayed.status === 409) {
-          // Claim superseded at the bridge — a newer dispatcher owns the
-          // entry; our disposition write would be fenced off anyway.
-          return { kind: "superseded" };
-        } else if (relayed.status === 404) {
-          // The capability flag lied (or a mixed-version pair slipped past) —
-          // retryable, the flag is re-read on every registration.
-          outcome = "unavailable";
-          reason = "queued-purge route not found (capability flag mismatch)";
-        } else if (relayed.answer.executeReady === true) {
-          // Reconcile proved the data is still present: clear the wait and
-          // dispatch an INFORMED execute now (read-only rounds never execute).
-          await clearPurgeReconcileWait(key, claim.token);
-          log(
-            `hub: purge queue reconciled ${sid.slice(0, 8)} — data still present, re-dispatching`,
-          );
-          continue;
-        } else if (
-          typeof relayed.answer.disposition === "string" &&
-          QUEUED_DISPOSITIONS.has(relayed.answer.disposition)
-        ) {
-          if (relayed.answer.operationId && relayed.answer.operationId !== claim.operationId) {
-            outcome = "unconfirmed";
-            reason = "operation id mismatch in the bridge answer";
-          } else {
-            outcome = relayed.answer.disposition as PurgeDisposition;
-            reason = relayed.answer.reason;
-          }
+          reason = "operation id mismatch in the bridge answer";
         } else {
-          // 200 without a usable disposition (or a 5xx): the outcome is
-          // unknown — unconfirmed, reconcile first.
-          outcome = "unconfirmed";
-          reason =
-            relayed.answer.reason ?? `bridge answered ${relayed.status} without a disposition`;
+          outcome = relayed.answer.disposition as PurgeDisposition;
+          reason = relayed.answer.reason;
         }
       } else {
-        // Legacy bridge: the shipped /delete face, mapped to dispositions —
-        // admission is by disposition, not by "was the relay a failure-skip"
-        // (item 5). The legacy face carries no queued binding; the capability
-        // gate (item 2) keeps QUEUED requests away from it.
-        const relayed = await relaySessionPurge(instance.port, sid);
-        if (relayed.kind === "unreachable") {
-          outcome = "unavailable";
-          reason = `bridge unreachable: ${relayed.error}`;
-        } else if (relayed.kind === "lost") {
-          outcome = "unconfirmed";
-          reason = `relay lost: ${relayed.error}`;
-        } else if (relayed.answer.purged === true) {
-          outcome = "completed";
-        } else if (relayed.status === 409) {
-          outcome = "blocked";
-          reason = relayed.answer.reason;
-        } else if ((relayed.answer.reason ?? "").startsWith("not-found")) {
-          // Not positive completion evidence (item 10): soft-deleted reads the
-          // same as byte removal — reconcile first.
-          outcome = "unconfirmed";
-          reason = relayed.answer.reason;
-        } else if ((relayed.answer.reason ?? "").startsWith("incomplete")) {
-          outcome = "incomplete";
-          reason = relayed.answer.reason;
-        } else {
-          outcome = "unavailable";
-          reason = relayed.answer.reason;
-        }
+        // 200 without a usable disposition (or a 5xx): the outcome is
+        // unknown — unconfirmed, reconcile first.
+        outcome = "unconfirmed";
+        reason = relayed.answer.reason ?? `bridge answered ${relayed.status} without a disposition`;
       }
-      const consumed = await consumePurgeDisposition(key, claim.token, outcome, reason);
+      const consumed = await consumePurgeDisposition(
+        key,
+        claim.token,
+        outcome,
+        reason,
+        claim.generation,
+      );
       if (!consumed) return { kind: "superseded" };
       return {
         kind: "settled",
         disposition: consumed.outcome,
         ...(consumed.reason !== undefined ? { reason: consumed.reason } : {}),
+        ...(bridgeLost ? { bridgeLost: true } : {}),
       };
     }
     return { kind: "not-claimed" };
@@ -1937,6 +1873,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
    * single-flight; workspaces sequential, relays pooled ≤4 hub-wide.
    */
   const runPurgeDrain = async (): Promise<void> => {
+    if (purgeDrainClosing) return;
     if (purgeDrainState.inFlight) {
       purgeDrainState.again = true;
       return;
@@ -1946,28 +1883,50 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // Settle evidence left by a dispatcher that died before consuming
       // (hub restart mid-relay) — item 9's "known settled" rule.
       await consumeSettledPurgeEntries();
+      // Bounded policy (item 3's expiry mutation) runs BEFORE recovery: an
+      // unclaimed intent past the TTL is retired WITHOUT its pending
+      // tombstone ever applying — a >30d-old request must not gain side
+      // effects on its way out.
+      await expirePurgeEntries();
       // Write-ahead recovery (item 1): intents whose tombstone never
       // committed are a defined case, not garbage — complete the tombstone
-      // phase hub-side. The bridge re-asserts the tombstone (and refuses to
-      // execute when it cannot) before every destructive act, so a
-      // soft-delete call that silently no-ops is covered at execution time.
-      const unapplied = readPurgeEntries().filter((e) => e.tombstoneApplied !== true);
-      if (unapplied.length > 0) {
-        const byWorkspace = new Map<string, string[]>();
-        for (const entry of unapplied) {
-          const key = purgeEntryKey(entry.workspacePath, entry.sid);
-          const keys = byWorkspace.get(entry.workspacePath) ?? [];
-          keys.push(key);
-          byWorkspace.set(entry.workspacePath, keys);
+      // phase hub-side. Under the store lock, PER ENTRY (the unlocked
+      // snapshot + workspace-wide delete could race a revival or re-request:
+      // re-tombstone a reopened session no intent covers, or mark a newer
+      // intent applied with an older write). Every recovery decision
+      // revalidates in the critical section — still unapplied, still inside
+      // the TTL, generation still the recorded one (a bumped generation means
+      // a revival REOPENED the session after this request; re-tombstoning it
+      // would hide a session no current intent covers, and the stale intent
+      // dies at the generation fence instead) — and touches only the
+      // intent's OWN row, marking it applied only after the tombstone write
+      // confirmed. A write that could not confirm retries next pass
+      // (softDeleteTask is idempotent); the bridge also re-asserts the
+      // tombstone before every destructive act.
+      await runInPurgeQueueLock(async ({ read, write }) => {
+        const store = read();
+        const now = Date.now();
+        let recovered = 0;
+        for (const entry of Object.values(store.entries)) {
+          if (entry.tombstoneApplied === true) continue;
+          if (now - entry.requestedAt > PURGE_ENTRY_TTL_MS) continue; // expiry recheck at admission
+          if (entry.generation !== purgeGenerationOf(store, entry.sid)) continue;
+          const tombstoned = await softDeleteTask(
+            {
+              taskId: entry.sid,
+              workspacePath: entry.workspacePath,
+            },
+            projectsDbPath,
+          );
+          if (!tombstoned) continue; // unconfirmed write — retry on the next pass
+          entry.tombstoneApplied = true;
+          entry.updatedAt = now;
+          recovered += 1;
         }
-        for (const [ws, keys] of byWorkspace) {
-          await softDeleteWorkspaceTasks(ws, projectsDbPath);
-          await markPurgeTombstonesApplied(keys);
-          log(`hub: purge queue recovered ${keys.length} tombstone(s) for ${ws}`);
+        if (recovered > 0) {
+          if (write(store)) log(`hub: purge queue recovered ${recovered} tombstone(s)`);
         }
-      }
-      // Bounded policy (item 3's expiry mutation): TTL sweep, unclaimed only.
-      await expirePurgeEntries();
+      });
       // Dispatch eligible entries. The snapshot read is only a selector —
       // every decision re-checks under the claim's lock.
       const pending = pendingPurgeEntries();
@@ -2009,13 +1968,28 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           continue;
         }
         let next = 0;
-        const workers = Array.from({ length: Math.min(4, entries.length) }, async () => {
-          while (next < entries.length) {
-            const entry = entries[next++]!;
-            await dispatchQueuedPurge(instance, entry.workspacePath, entry.sid);
-          }
-        });
+        // Circuit breaker shared by the pool: two consecutive confirmed
+        // bridge losses stop new claims for this pass — the remaining sids
+        // keep their attempts, and the next trigger reselects a healthy
+        // bridge instead of burning one attempt per sid on a dead port.
+        let unreachableStreak = 0;
+        const workers = Array.from(
+          { length: Math.min(PURGE_RELAY_LIMIT, entries.length) },
+          async () => {
+            while (next < entries.length && unreachableStreak < 2) {
+              const entry = entries[next++]!;
+              const out = await dispatchQueuedPurge(instance, entry.workspacePath, entry.sid);
+              if (out.kind === "settled" && out.bridgeLost) unreachableStreak++;
+              else unreachableStreak = 0;
+            }
+          },
+        );
         await Promise.all(workers);
+        if (unreachableStreak >= 2) {
+          warn(
+            `hub: purge drain stopped dispatching ${workspacePath} — the selected bridge stopped answering`,
+          );
+        }
       }
     } finally {
       purgeDrainState.inFlight = false;
@@ -2910,14 +2884,57 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       // read as "bytes destroyed" for sessions nobody purged.
       const PURGE_REQUEST_CAP = 200;
       const rawIds = (body as { ids?: unknown } | undefined)?.ids;
-      const requestedIds = Array.isArray(rawIds)
-        ? rawIds.filter((x): x is string => typeof x === "string" && /^[\w.:-]+$/.test(x))
-        : undefined;
-      const allIds = purge
-        ? (requestedIds ?? (await workspaceTaskIds(workspacePath, projectsDbPath)))
+      let requestedIds: string[] | undefined;
+      if (rawIds !== undefined) {
+        // An EXPLICIT selection is validated strictly BEFORE anything
+        // applies: a malformed or empty `ids` must 400 here, never fall
+        // back to the whole workspace — that fallback would hard-purge up
+        // to 200 unrelated sessions on a mere client typing bug.
+        if (!Array.isArray(rawIds)) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("ids must be an array of session ids");
+          return;
+        }
+        const valid = rawIds.filter(
+          (x): x is string => typeof x === "string" && /^[\w.:-]+$/.test(x),
+        );
+        if (valid.length !== rawIds.length) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("ids contains an invalid session id");
+          return;
+        }
+        if (valid.length === 0) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("ids must not be empty");
+          return;
+        }
+        requestedIds = valid;
+      }
+      const selectedIds = purge
+        ? [...new Set(requestedIds ?? (await workspaceTaskIds(workspacePath, projectsDbPath)))]
         : [];
-      const ids = allIds.slice(0, PURGE_REQUEST_CAP);
-      const overflowIds = allIds.slice(PURGE_REQUEST_CAP);
+      // Hub-side attribution gate (item 7 at the enqueue end): an id is
+      // eligible for THIS workspace's purge only when the tasks index binds
+      // it here. The legacy /delete face resolves the workspace by sid
+      // alone — an unvalidated foreign id could be purged through a bridge
+      // that never checks. The queued route re-checks bridge-side; the hub
+      // must not even RECORD a cross-workspace intent.
+      const eligibleIds: string[] = [];
+      const attributionSkipped: Array<{ id: string; reason: string }> = [];
+      if (purge) {
+        for (const sid of selectedIds) {
+          const att = await taskWorkspacePath(sid, projectsDbPath);
+          if (att === workspacePath) eligibleIds.push(sid);
+          else {
+            attributionSkipped.push({
+              id: sid,
+              reason: att ? "workspace attribution mismatch" : "workspace attribution unavailable",
+            });
+          }
+        }
+      }
+      const ids = eligibleIds.slice(0, PURGE_REQUEST_CAP);
+      const overflowIds = eligibleIds.slice(PURGE_REQUEST_CAP);
       if (!purge) {
         const deletedTasks = await softDeleteWorkspaceTasks(workspacePath, projectsDbPath);
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -2960,33 +2977,51 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       }
       const deletedTasks = await softDeleteWorkspaceTasks(workspacePath, projectsDbPath);
       const recordedKeys = [...intents.recorded, ...intents.mergedInFlight];
-      await markPurgeTombstonesApplied(recordedKeys);
-      // Same serve-bridge selection order as the history listing (fresh →
-      // incubate → any healthy): the v4 deletion face runs on the bridge's
-      // backend, and the hub is only a byte proxy with no backend of its own.
+      // Mark the write-ahead phase complete ONLY on a confirmed commit:
+      // softDeleteWorkspaceTasks answers 0 for BOTH a failure and a no-op,
+      // and marking on a failure would skip recovery forever. A 0 leaves the
+      // intents unapplied — the drain's per-entry recovery re-applies
+      // (idempotent) and marks then; the bridge re-asserts the tombstone
+      // before every destructive act either way.
+      if (deletedTasks > 0) await markPurgeTombstonesApplied(recordedKeys);
+      else warn("hub: purge tombstone write unconfirmed — drain recovery will re-assert");
+      // Serve-bridge selection for the purge, with the capability gate as a
+      // HARD filter (item 2): a queue-backed intent only ever executes
+      // through the queued-purge route — the legacy /delete face carries no
+      // claim/generation binding. Fresh pick → incubate → already-registered,
+      // each step capability-filtered; a legacy-only fleet falls through to
+      // the durable-queue response below (the drain completes the purges when
+      // a capable bridge registers).
       let entry = await pickServeForNewWork(workspacePath);
+      if (entry && entry.queuedPurge !== true) entry = undefined;
       if (!entry) {
         try {
           const incubated = await joinIncubation(workspacePath, "serve");
           entry =
             instances.get(incubated.id) ??
-            findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
+            findServeInstances(workspacePath).find(
+              (x) => x.unhealthySince === undefined && x.queuedPurge === true,
+            );
         } catch (e) {
           warn(`hub: purge incubation failed: ${e instanceof Error ? e.message : String(e)}`);
-          entry = findServeInstances(workspacePath).find((x) => x.unhealthySince === undefined);
+          entry = findServeInstances(workspacePath).find(
+            (x) => x.unhealthySince === undefined && x.queuedPurge === true,
+          );
         }
+        if (entry && entry.queuedPurge !== true) entry = undefined;
       }
       const purged: string[] = [];
       // Durably queued = the intent stands in the purge queue and the drain
       // owns its completion (both the no-bridge case and retryable
       // dispositions). Reported as `queued: n` + ids, item 11.
       const queuedIds: string[] = [];
-      const skipped: Array<{ id: string; reason: string; disposition?: string }> = overflowIds.map(
-        (id) => ({
+      const skipped: Array<{ id: string; reason: string; disposition?: string }> = [
+        ...attributionSkipped,
+        ...overflowIds.map((id) => ({
           id,
           reason: `purge request cap (${PURGE_REQUEST_CAP}) — re-issue with ids to continue`,
-        }),
-      );
+        })),
+      ];
       if (!entry) {
         // The intents are DURABLE now — the residue case this whole proposal
         // exists for. Tombstones applied, the drain completes the purges
@@ -2994,7 +3029,7 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
         queuedIds.push(...ids);
         schedulePurgeDrain();
         warn(
-          `hub: no serve bridge for ${workspacePath} — ${ids.length} purge intent(s) durably queued`,
+          `hub: no capable serve bridge for ${workspacePath} — ${ids.length} purge intent(s) durably queued`,
         );
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end(
@@ -3015,9 +3050,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
       const dispositions: Array<{ id: string; disposition: string; reason?: string }> = [];
       const inFlightKeys = new Set(intents.mergedInFlight);
       let next = 0;
-      // Bounded fan-out: 4 concurrent relays is enough throughput for the
-      // per-id preview→execute round-trips without hammering one backend.
-      const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
+      // Bounded fan-out: the SHARED hub-wide relay limiter (request path and
+      // drain alike) caps concurrent relays at 4.
+      const workers = Array.from({ length: Math.min(PURGE_RELAY_LIMIT, ids.length) }, async () => {
         while (next < ids.length) {
           const sid = ids[next++]!;
           // A re-request never replaces an active claim (item 4): the
@@ -3028,8 +3063,20 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
           }
           const out = await dispatchQueuedPurge(target, workspacePath, sid);
           if (out.kind === "not-claimed" || out.kind === "superseded") {
-            // In flight elsewhere / attempts cap / store busy — the queue
-            // owns the entry either way.
+            // superseded = in flight elsewhere (the queue owns the entry).
+            // not-claimed splits further: a MISSING entry means the attempts
+            // cap retired it or the settle already removed it — reporting
+            // that as queued would promise work nobody owns.
+            if (
+              out.kind === "not-claimed" &&
+              readPurgeEntry(purgeEntryKey(workspacePath, sid)) === undefined
+            ) {
+              skipped.push({
+                id: sid,
+                reason: "not queueable (attempts cap or already settled)",
+              });
+              continue;
+            }
             queuedIds.push(sid);
             continue;
           }
@@ -4010,7 +4057,9 @@ export function startHub(options: HubOptions & { onIdleExit?: () => void }): Pro
     for (const t of timers) clearInterval(t);
     // The coalesced drain kick is a one-shot, not in `timers` — a pending one
     // must not fire after close (the queue store is machine-global; a closed
-    // hub's pass would touch entries another hub now owns).
+    // hub's pass would touch entries another hub now owns). The closing flag
+    // also stops a RUNNING pass from scheduling successors or dispatching.
+    purgeDrainClosing = true;
     if (purgeDrainState.timer) {
       clearTimeout(purgeDrainState.timer);
       purgeDrainState.timer = null;

@@ -48,6 +48,7 @@ import { deleteTaskRows, retireTasks, softDeleteTask, taskWorkspacePath } from "
 import { log, warn } from "../utils.js";
 import {
   purgeEntryKey,
+  purgeGenerationOf,
   readPurgeEntry,
   recordPurgeDisposition,
   runInPurgeQueueLock,
@@ -354,9 +355,10 @@ async function runDeletionPreview(
       },
     };
   }
-  if (preview?.completed) {
+  if (preview?.completed === true) {
     // Positive completion receipt (item 10): a previous execution destroyed
-    // the bytes — finish the record, never re-execute.
+    // the bytes — finish the record, never re-execute. Runtime-validated:
+    // a malformed truthy value must not read as a receipt.
     await deleteTaskRows([sessionId]);
     return { kind: "answer", answer: { disposition: "completed" } };
   }
@@ -369,7 +371,7 @@ async function runDeletionPreview(
     }
     return { kind: "answer", answer: { disposition: "blocked", reason: preview.blockedReason } };
   }
-  if (!preview?.revision) {
+  if (typeof preview?.revision !== "string" || preview.revision.length === 0) {
     return {
       kind: "answer",
       answer: { disposition: "unavailable", reason: "preview returned no revision" },
@@ -424,16 +426,24 @@ async function handleQueuedPurge(
       ...(a.executeReady !== undefined ? { executeReady: a.executeReady } : {}),
     });
   };
-  const recordOutcome = (disposition: PurgeDisposition, reason?: string): void => {
+  const recordOutcome = async (disposition: PurgeDisposition, reason?: string): Promise<void> => {
     // Durable evidence, fenced by the claim token: even if the hub dies
-    // before recording, the entry reads "known settled" (item 9).
-    void recordPurgeDisposition(
+    // before recording, the entry reads "known settled" (item 9). AWAITED
+    // before the answer — a reply that outruns its own disposition record
+    // leaves the outcome to a race the sweep may not win.
+    const ok = await recordPurgeDisposition(
       purgeEntryKey(body.workspacePath, sessionId),
       body.claimToken,
       disposition,
       reason,
       body.operationId,
-    ).catch(() => undefined);
+      body.generation,
+    );
+    if (!ok) {
+      warn(
+        `purge-queue: queued purge of ${sessionId.slice(0, 8)} disposition ${disposition} did not persist — the claim's reclaim rules cover it`,
+      );
+    }
   };
 
   // Live conversations are never purged — blocked (retryable), not refused:
@@ -450,14 +460,30 @@ async function handleQueuedPurge(
   const currentWorkspace = await taskWorkspacePath(sessionId);
   if (!currentWorkspace) {
     const a = { disposition: "unavailable" as const, reason: "workspace attribution unavailable" };
-    recordOutcome(a.disposition, a.reason);
+    await recordOutcome(a.disposition, a.reason);
     answer(a);
     return;
   }
   if (currentWorkspace !== body.workspacePath) {
     const a = { disposition: "terminal" as const, reason: "workspace attribution changed" };
-    recordOutcome(a.disposition, a.reason);
+    await recordOutcome(a.disposition, a.reason);
     answer(a);
+    return;
+  }
+  const entryKey = purgeEntryKey(body.workspacePath, sessionId);
+  // Early fence (item 9): refuse a dispatch that no longer matches the
+  // entry's CURRENT claim and generation BEFORE any write — a superseded or
+  // pre-revival dispatch must not re-tombstone a reopened session, and a
+  // completion receipt must not clean a row it no longer owns. The
+  // authoritative re-check runs again under the store lock below.
+  const early = readPurgeEntry(entryKey);
+  if (
+    !early ||
+    early.claim?.token !== body.claimToken ||
+    early.claim.operationId !== body.operationId ||
+    early.generation !== body.generation
+  ) {
+    sendText(res, 409, "claim superseded");
     return;
   }
   // Reconcile mode (entry state, read before anything writes): the previous
@@ -465,8 +491,7 @@ async function handleQueuedPurge(
   // retry (items 5 + 10). A reconcile never re-creates a tombstone either:
   // the tombstone from the intent's own enqueue stands, and a completed
   // purge's removed row must not be resurrected as a zombie.
-  const entryKey = purgeEntryKey(body.workspacePath, sessionId);
-  const reconcile = readPurgeEntry(entryKey)?.awaitingReconcile === true;
+  const reconcile = early.awaitingReconcile === true;
   if (!reconcile) {
     // Hide before destroy, every time (the hub applied the tombstone at
     // enqueue; this re-asserts it at execution — idempotent, and the only
@@ -478,7 +503,7 @@ async function handleQueuedPurge(
     });
     if (!tombstoned) {
       const a = { disposition: "unavailable" as const, reason: "tombstone unavailable" };
-      recordOutcome(a.disposition, a.reason);
+      await recordOutcome(a.disposition, a.reason);
       answer(a);
       return;
     }
@@ -486,7 +511,7 @@ async function handleQueuedPurge(
   const previewOutcome = await runDeletionPreview(server, sessionId, body.workspacePath, reconcile);
   if (previewOutcome.kind === "answer") {
     const a = previewOutcome.answer;
-    if (a.disposition) recordOutcome(a.disposition, a.reason);
+    if (a.disposition) await recordOutcome(a.disposition, a.reason);
     answer(a);
     return;
   }
@@ -521,14 +546,30 @@ async function handleQueuedPurge(
       ) {
         return { kind: "superseded" as const };
       }
+      // First-wins (item 9): a concurrent delivery carrying the SAME valid
+      // claim must not re-execute over a recorded outcome — echo it instead.
+      // Upstream's operation-id dedup is the last-resort guard, never the
+      // bridge's first line of defense.
+      if (entry.disposition) {
+        return {
+          kind: "answer" as const,
+          answer: {
+            disposition: entry.disposition.outcome,
+            ...(entry.disposition.reason !== undefined ? { reason: entry.disposition.reason } : {}),
+          },
+        };
+      }
       // Generation re-check (item 8): the intent's generation must still be
       // the session's CURRENT deletion generation. Stale = the session was
-      // reopened (revival bumped it) — terminal, never a retry.
-      if ((store.generations[sessionId] ?? 0) !== entry.generation) {
+      // reopened (revival bumped it) — terminal, never a retry. Own-property
+      // safe: a raw sid is the JSON key here, and inherited object names
+      // ("constructor") would otherwise answer a lookup with a function.
+      if (purgeGenerationOf(store, sessionId) !== entry.generation) {
         entry.disposition = {
           outcome: "terminal",
           reason: "deletion generation stale (session reopened)",
           operationId: body.operationId,
+          generation: body.generation,
           at: Date.now(),
         };
         entry.updatedAt = Date.now();
@@ -544,6 +585,64 @@ async function handleQueuedPurge(
           },
         };
       }
+      // Admission re-checks: the request-path checks ran BEFORE the preview
+      // and this lock wait, which can outlast them by tens of seconds. All
+      // three are cheap reads under the lock the execute is serialized on.
+      if (!hardDeleteArmed()) {
+        const reason = "purge disarmed while queued";
+        entry.disposition = {
+          outcome: "terminal",
+          reason,
+          operationId: body.operationId,
+          generation: body.generation,
+          at: Date.now(),
+        };
+        entry.updatedAt = Date.now();
+        write(store);
+        warn(`purge-queue: queued purge of ${sessionId.slice(0, 8)} — ${reason}`);
+        return {
+          kind: "answer" as const,
+          answer: { disposition: "terminal" as const, reason },
+        };
+      }
+      if (liveZcodeSids(server).has(sessionId)) {
+        const reason = "session is live";
+        entry.disposition = {
+          outcome: "blocked",
+          reason,
+          operationId: body.operationId,
+          generation: body.generation,
+          at: Date.now(),
+        };
+        entry.updatedAt = Date.now();
+        write(store);
+        return { kind: "answer" as const, answer: { disposition: "blocked" as const, reason } };
+      }
+      const admissionWorkspace = await taskWorkspacePath(sessionId);
+      if (!admissionWorkspace || admissionWorkspace !== body.workspacePath) {
+        const reason = admissionWorkspace
+          ? "workspace attribution changed"
+          : "workspace attribution unavailable";
+        entry.disposition = {
+          outcome: admissionWorkspace ? "terminal" : "unavailable",
+          reason,
+          operationId: body.operationId,
+          generation: body.generation,
+          at: Date.now(),
+        };
+        entry.updatedAt = Date.now();
+        write(store);
+        warn(
+          `purge-queue: queued purge of ${sessionId.slice(0, 8)} — ${reason} at execute admission`,
+        );
+        return {
+          kind: "answer" as const,
+          answer: {
+            disposition: admissionWorkspace ? ("terminal" as const) : ("unavailable" as const),
+            reason,
+          },
+        };
+      }
       try {
         const resp = await backendRequest(server, "v4/storage/sessionData/deletionExecute", {
           sessionId,
@@ -554,11 +653,33 @@ async function handleQueuedPurge(
           operationId: body.operationId,
         });
         if (resp.error) {
-          const reason = `execute failed: ${resp.error.message ?? "unknown"}`;
+          const message = resp.error.message ?? "unknown";
+          // The session's state VANISHED between preview and execute (another
+          // actor may have completed a delete): the outcome is unknown, not a
+          // known refusal — unconfirmed, reconcile first (item 10).
+          if (/not.?found/i.test(message)) {
+            const reason = `execute not found: ${message}`;
+            entry.disposition = {
+              outcome: "unconfirmed",
+              reason,
+              operationId: body.operationId,
+              generation: body.generation,
+              at: Date.now(),
+            };
+            entry.updatedAt = Date.now();
+            write(store);
+            warn(`purge-queue: queued purge of ${sessionId.slice(0, 8)} unconfirmed: ${reason}`);
+            return {
+              kind: "answer" as const,
+              answer: { disposition: "unconfirmed" as const, reason },
+            };
+          }
+          const reason = `execute failed: ${message}`;
           entry.disposition = {
             outcome: "unavailable",
             reason,
             operationId: body.operationId,
+            generation: body.generation,
             at: Date.now(),
           };
           entry.updatedAt = Date.now();
@@ -570,14 +691,23 @@ async function handleQueuedPurge(
         }
         const result = (resp.result ?? {}) as DeletionResult;
         if (result.status === "deleted") {
-          await deleteTaskRows([sessionId]);
+          // The disposition is durable BEFORE the row goes: a crash after the
+          // row removal must never orphan the completion evidence behind a
+          // null workspace attribution (the receipt could then never be
+          // re-read — taskWorkspacePath answers nothing for a removed row).
           entry.disposition = {
             outcome: "completed",
             operationId: body.operationId,
+            generation: body.generation,
             at: Date.now(),
           };
           entry.updatedAt = Date.now();
-          write(store);
+          if (!write(store)) {
+            warn(
+              `purge-queue: queued purge of ${sessionId.slice(0, 8)} completed but the disposition did not persist — recovery re-reads the upstream receipt`,
+            );
+          }
+          await deleteTaskRows([sessionId]);
           log(
             `remote: session ${sessionId.slice(0, 8)} purged via queued intent (v4 deletion face)`,
           );
@@ -592,6 +722,7 @@ async function handleQueuedPurge(
             outcome: "incomplete",
             reason,
             operationId: body.operationId,
+            generation: body.generation,
             at: Date.now(),
           };
           entry.updatedAt = Date.now();
@@ -604,16 +735,21 @@ async function handleQueuedPurge(
             answer: { disposition: "incomplete" as const, reason },
           };
         }
-        const reason = result.reason ?? result.status ?? "unknown";
+        // An execute reply that proves nothing (unknown status / malformed) is
+        // AMBIGUOUS — the delete may or may not have been admitted.
+        // unconfirmed (reconcile first), never a retryable-looking blocked.
+        const reason = `ambiguous execute reply: ${result.reason ?? result.status ?? "unknown"}`;
         entry.disposition = {
-          outcome: "blocked",
+          outcome: "unconfirmed",
           reason,
           operationId: body.operationId,
+          generation: body.generation,
           at: Date.now(),
         };
         entry.updatedAt = Date.now();
         write(store);
-        return { kind: "answer" as const, answer: { disposition: "blocked" as const, reason } };
+        warn(`purge-queue: queued purge of ${sessionId.slice(0, 8)} unconfirmed: ${reason}`);
+        return { kind: "answer" as const, answer: { disposition: "unconfirmed" as const, reason } };
       } catch (e) {
         // The outcome is UNKNOWN (timeout or lost reply AFTER a possible
         // dispatch) — `unconfirmed`: reconcile first, never a blind retry.
@@ -622,6 +758,7 @@ async function handleQueuedPurge(
           outcome: "unconfirmed",
           reason,
           operationId: body.operationId,
+          generation: body.generation,
           at: Date.now(),
         };
         entry.updatedAt = Date.now();
